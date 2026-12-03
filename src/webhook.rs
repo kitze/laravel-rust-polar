@@ -1,0 +1,437 @@
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, KeyInit, Mac};
+use laravel::cache;
+use laravel::config::Section;
+use laravel::errors::Status;
+use laravel::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+
+use crate::config::{MAX_WEBHOOK_TOLERANCE_SECS, MIN_WEBHOOK_TOLERANCE_SECS, PolarConfig};
+use crate::events::{
+    PolarCheckoutCreated, PolarCustomerStateChanged, PolarOrderPaid, PolarOrderRefunded,
+    PolarSubscriptionCanceled, PolarSubscriptionRevoked, PolarWebhookReceived,
+};
+use crate::types::PolarCustomerState;
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, thiserror::Error, Status)]
+#[non_exhaustive]
+pub enum WebhookError {
+    #[error("Polar billing is disabled.")]
+    #[status(404)]
+    Disabled,
+
+    #[error("Polar webhook secret or environment is invalid or not configured.")]
+    #[status(503)]
+    Unconfigured,
+
+    #[error("Missing required Standard Webhooks headers.")]
+    #[status(400)]
+    MissingHeaders,
+
+    #[error("Webhook timestamp is invalid or outside the allowed replay window.")]
+    #[status(400)]
+    InvalidTimestamp,
+
+    #[error("Webhook signature verification failed.")]
+    #[status(401)]
+    InvalidSignature,
+
+    #[error("Webhook body is not valid JSON.")]
+    #[status(400)]
+    InvalidPayload,
+
+    #[error("Webhook payload is missing required fields for this event type.")]
+    #[status(422)]
+    InvalidEventData,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookEnvelope {
+    #[serde(rename = "type")]
+    event_type: String,
+    data: Value,
+}
+
+enum ParsedTypedEvent {
+    CheckoutCreated(PolarCheckoutCreated),
+    OrderPaid(PolarOrderPaid),
+    OrderRefunded(PolarOrderRefunded),
+    CustomerStateChanged(PolarCustomerStateChanged),
+    SubscriptionCanceled(PolarSubscriptionCanceled),
+    SubscriptionRevoked(PolarSubscriptionRevoked),
+    Unknown,
+}
+
+/// Strictly decodes a Standard Webhooks (`whsec_<base64>`) or Polar raw (`polar_whs_...`) secret.
+/// Rejects empty secrets, empty decoded keys, and malformed `whsec_` base64 without fallback.
+pub fn decode_webhook_secret(secret: &str) -> Result<Vec<u8>, WebhookError> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err(WebhookError::Unconfigured);
+    }
+    let key = if let Some(encoded) = trimmed.strip_prefix("whsec_") {
+        let encoded_trimmed = encoded.trim();
+        if encoded_trimmed.is_empty() {
+            return Err(WebhookError::Unconfigured);
+        }
+        STANDARD
+            .decode(encoded_trimmed)
+            .map_err(|_| WebhookError::Unconfigured)?
+    } else {
+        trimmed.as_bytes().to_vec()
+    };
+
+    if key.is_empty() {
+        return Err(WebhookError::Unconfigured);
+    }
+    Ok(key)
+}
+
+fn sign_raw_timestamp(
+    key: &[u8],
+    webhook_id: &str,
+    timestamp_raw: &str,
+    body: &[u8],
+) -> String {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any non-empty key");
+    mac.update(webhook_id.as_bytes());
+    mac.update(b".");
+    mac.update(timestamp_raw.as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    let signature = STANDARD.encode(mac.finalize().into_bytes());
+    format!("v1,{signature}")
+}
+
+/// Sign a payload using Standard Webhooks (`v1,<base64-hmac-sha256>`).
+/// Panics only if `secret` is invalid/empty; prefer [`try_sign_standard_webhook`] for untrusted config.
+pub fn sign_standard_webhook(
+    secret: &str,
+    webhook_id: &str,
+    timestamp: i64,
+    body: &[u8],
+) -> String {
+    try_sign_standard_webhook(secret, webhook_id, timestamp, body)
+        .expect("valid non-empty webhook secret")
+}
+
+pub fn try_sign_standard_webhook(
+    secret: &str,
+    webhook_id: &str,
+    timestamp: i64,
+    body: &[u8],
+) -> Result<String, WebhookError> {
+    let key = decode_webhook_secret(secret)?;
+    Ok(sign_raw_timestamp(
+        &key,
+        webhook_id,
+        &timestamp.to_string(),
+        body,
+    ))
+}
+
+/// Verify a Standard Webhooks signature header against the exact raw request body.
+/// Returns the parsed Unix timestamp on success.
+pub fn verify_standard_webhook(
+    secret: &str,
+    webhook_id: &str,
+    timestamp_str: &str,
+    signature_header: &str,
+    body: &[u8],
+    now_unix: i64,
+    tolerance_seconds: u64,
+) -> Result<i64, WebhookError> {
+    if webhook_id.trim().is_empty() {
+        return Err(WebhookError::MissingHeaders);
+    }
+    if !(MIN_WEBHOOK_TOLERANCE_SECS..=MAX_WEBHOOK_TOLERANCE_SECS).contains(&tolerance_seconds) {
+        return Err(WebhookError::Unconfigured);
+    }
+
+    let ts_raw = timestamp_str.trim();
+    let timestamp: i64 = ts_raw
+        .parse()
+        .map_err(|_| WebhookError::InvalidTimestamp)?;
+
+    // Overflow-safe absolute difference (handles i64::MIN / i64::MAX cleanly).
+    if now_unix.abs_diff(timestamp) > tolerance_seconds {
+        return Err(WebhookError::InvalidTimestamp);
+    }
+
+    let key = decode_webhook_secret(secret)?;
+    let expected = sign_raw_timestamp(&key, webhook_id, ts_raw, body);
+    let expected_sig = expected.strip_prefix("v1,").unwrap_or(&expected).as_bytes();
+
+    let matched = signature_header
+        .split_whitespace()
+        .filter_map(|part| part.strip_prefix("v1,"))
+        .any(|candidate| {
+            let candidate_bytes = candidate.as_bytes();
+            candidate_bytes.len() == expected_sig.len()
+                && bool::from(candidate_bytes.ct_eq(expected_sig))
+        });
+
+    if matched {
+        Ok(timestamp)
+    } else {
+        Err(WebhookError::InvalidSignature)
+    }
+}
+
+pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::Result<Response> {
+    if !config.enabled {
+        return Err(WebhookError::Disabled.into());
+    }
+
+    let env = config
+        .environment()
+        .map_err(|err| {
+            tracing::error!(error = %err, "Invalid POLAR_ENV configuration");
+            WebhookError::Unconfigured
+        })?;
+    let tolerance = config.tolerance_seconds().map_err(|err| {
+        tracing::error!(error = %err, "Invalid POLAR_WEBHOOK_TOLERANCE_SECONDS");
+        WebhookError::Unconfigured
+    })?;
+    let secret = config.webhook_secret().ok_or(WebhookError::Unconfigured)?;
+
+    let body = request.content().ok_or(WebhookError::InvalidPayload)?;
+    let webhook_id = request
+        .header("webhook-id")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or(WebhookError::MissingHeaders)?
+        .to_owned();
+    let timestamp_header = request
+        .header("webhook-timestamp")
+        .ok_or(WebhookError::MissingHeaders)?;
+    let signature = request
+        .header("webhook-signature")
+        .ok_or(WebhookError::MissingHeaders)?;
+
+    let webhook_timestamp = verify_standard_webhook(
+        secret,
+        &webhook_id,
+        timestamp_header,
+        signature,
+        body.as_ref(),
+        laravel::now().timestamp().as_second(),
+        tolerance,
+    )
+    .inspect_err(|err| {
+        tracing::warn!(webhook_id = %webhook_id, error = %err, "Polar webhook verification failed");
+    })?;
+
+    let envelope: WebhookEnvelope =
+        serde_json::from_slice(body.as_ref()).map_err(|_| WebhookError::InvalidPayload)?;
+
+    // Validate known billing events BEFORE claiming dedup key or dispatching any listener.
+    let typed = parse_typed_event(
+        &webhook_id,
+        webhook_timestamp,
+        &envelope.event_type,
+        envelope.data.clone(),
+    )?;
+
+    // Atomic duplicate suppression via Laravel's configured cache store (Redis/DB/memory).
+    let dedup_key = format!("polar:webhook:{}:{webhook_id}", env.as_str());
+    let claimed = cache::add(
+        &dedup_key,
+        true,
+        Duration::from_secs(config.dedup_ttl_seconds()),
+    )
+    .await?;
+    if !claimed {
+        tracing::info!(
+            webhook_id = %webhook_id,
+            event_type = %envelope.event_type,
+            "Skipping duplicate Polar webhook delivery"
+        );
+        return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
+    }
+
+    let dispatch_result: laravel::Result<()> = async {
+        PolarWebhookReceived {
+            webhook_id: webhook_id.clone(),
+            webhook_timestamp,
+            event_type: envelope.event_type.clone(),
+            data: envelope.data,
+        }
+        .dispatch()
+        .await?;
+
+        dispatch_parsed(typed).await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = dispatch_result {
+        // Release claim so Polar's retry can reprocess after a transient listener error.
+        let _ = cache::forget(&dedup_key).await;
+        tracing::error!(
+            webhook_id = %webhook_id,
+            event_type = %envelope.event_type,
+            error = %err,
+            "Polar webhook listener failed; released dedup claim for retry"
+        );
+        return Err(err);
+    }
+
+    Ok(Json(json!({ "received": true })).into_response())
+}
+
+fn parse_typed_event(
+    webhook_id: &str,
+    webhook_timestamp: i64,
+    event_type: &str,
+    data: Value,
+) -> Result<ParsedTypedEvent, WebhookError> {
+    match event_type {
+        "checkout.created" => Ok(ParsedTypedEvent::CheckoutCreated(PolarCheckoutCreated {
+            webhook_id: webhook_id.to_owned(),
+            webhook_timestamp,
+            data,
+        })),
+        "order.paid" => {
+            let order_id = req_str(&data, "id")?;
+            let amount = req_i64_any(&data, &["total_amount", "amount"])?;
+            let currency = req_str(&data, "currency")?;
+            let customer_id = opt_str(&data, "customer_id");
+            let external_customer_id = data
+                .get("customer")
+                .and_then(|c| opt_str(c, "external_id"));
+            let product_id = opt_str(&data, "product_id");
+            let checkout_id = opt_str(&data, "checkout_id");
+            let metadata = data.get("metadata").cloned().unwrap_or_else(|| json!({}));
+
+            Ok(ParsedTypedEvent::OrderPaid(PolarOrderPaid {
+                webhook_id: webhook_id.to_owned(),
+                webhook_timestamp,
+                order_id,
+                customer_id,
+                external_customer_id,
+                product_id,
+                checkout_id,
+                amount,
+                currency,
+                metadata,
+                raw: data,
+            }))
+        }
+        "order.refunded" => {
+            let order_id = req_str(&data, "id")?;
+            let total_refunded_amount = req_i64_any(&data, &["refunded_amount", "amount"])?;
+            let currency = req_str(&data, "currency")?;
+            let customer_id = opt_str(&data, "customer_id");
+            let product_id = opt_str(&data, "product_id");
+            let metadata = data.get("metadata").cloned().unwrap_or_else(|| json!({}));
+
+            Ok(ParsedTypedEvent::OrderRefunded(PolarOrderRefunded {
+                webhook_id: webhook_id.to_owned(),
+                webhook_timestamp,
+                order_id,
+                customer_id,
+                product_id,
+                total_refunded_amount,
+                currency,
+                metadata,
+                raw: data,
+            }))
+        }
+        "customer.state_changed" => {
+            let state: PolarCustomerState = serde_json::from_value(data.clone()).map_err(|err| {
+                tracing::error!(
+                    webhook_id = %webhook_id,
+                    error = %err,
+                    "Failed to deserialize PolarCustomerState from verified webhook"
+                );
+                WebhookError::InvalidEventData
+            })?;
+            Ok(ParsedTypedEvent::CustomerStateChanged(
+                PolarCustomerStateChanged {
+                    webhook_id: webhook_id.to_owned(),
+                    webhook_timestamp,
+                    state,
+                    raw: data,
+                },
+            ))
+        }
+        "subscription.canceled" => {
+            let subscription_id = req_str(&data, "id")?;
+            let external_customer_id = data
+                .get("customer")
+                .and_then(|c| opt_str(c, "external_id"));
+            Ok(ParsedTypedEvent::SubscriptionCanceled(
+                PolarSubscriptionCanceled {
+                    webhook_id: webhook_id.to_owned(),
+                    webhook_timestamp,
+                    subscription_id,
+                    external_customer_id,
+                    raw: data,
+                },
+            ))
+        }
+        "subscription.revoked" => {
+            let subscription_id = req_str(&data, "id")?;
+            let external_customer_id = data
+                .get("customer")
+                .and_then(|c| opt_str(c, "external_id"));
+            Ok(ParsedTypedEvent::SubscriptionRevoked(
+                PolarSubscriptionRevoked {
+                    webhook_id: webhook_id.to_owned(),
+                    webhook_timestamp,
+                    subscription_id,
+                    external_customer_id,
+                    raw: data,
+                },
+            ))
+        }
+        other => {
+            tracing::debug!(webhook_id = %webhook_id, event_type = %other, "Unhandled Polar event type; dispatched generic event only");
+            Ok(ParsedTypedEvent::Unknown)
+        }
+    }
+}
+
+async fn dispatch_parsed(event: ParsedTypedEvent) -> laravel::Result<()> {
+    match event {
+        ParsedTypedEvent::CheckoutCreated(e) => e.dispatch().await?,
+        ParsedTypedEvent::OrderPaid(e) => e.dispatch().await?,
+        ParsedTypedEvent::OrderRefunded(e) => e.dispatch().await?,
+        ParsedTypedEvent::CustomerStateChanged(e) => e.dispatch().await?,
+        ParsedTypedEvent::SubscriptionCanceled(e) => e.dispatch().await?,
+        ParsedTypedEvent::SubscriptionRevoked(e) => e.dispatch().await?,
+        ParsedTypedEvent::Unknown => {}
+    }
+    Ok(())
+}
+
+fn opt_str(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn req_str(value: &Value, key: &str) -> Result<String, WebhookError> {
+    opt_str(value, key).ok_or(WebhookError::InvalidEventData)
+}
+
+fn req_i64_any(value: &Value, keys: &[&str]) -> Result<i64, WebhookError> {
+    for key in keys {
+        if let Some(num) = value.get(*key).and_then(Value::as_i64) {
+            return Ok(num);
+        }
+    }
+    Err(WebhookError::InvalidEventData)
+}

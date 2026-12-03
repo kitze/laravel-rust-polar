@@ -1,0 +1,289 @@
+use std::collections::BTreeMap;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, KeyInit, Mac};
+use laravel::event;
+use laravel::foundation::ApplicationBuilder;
+use laravel::http::client;
+use laravel::testing::prelude::*;
+use laravel_rust_polar::{
+    CreateCheckoutRequest, CustomerPortalSession, PolarClient, PolarConfig,
+    PolarCustomerStateChanged, PolarEnvironment, PolarOrderPaid, PolarServiceProvider,
+    decode_webhook_secret, sign_standard_webhook, verify_standard_webhook,
+};
+use serde_json::json;
+use sha2::Sha256;
+
+fn configure(enabled: bool, env_name: &str) -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POLAR_ENABLED", if enabled { "true" } else { "false" }),
+            ("POLAR_ENV", env_name),
+            ("POLAR_ACCESS_TOKEN_SANDBOX", "polar_oat_secret_test_token"),
+            ("POLAR_WEBHOOK_SECRET_SANDBOX", "polar_whs_test_secret_1234"),
+            ("POLAR_BENEFIT_PRO_ID_SANDBOX", "ben_pro_123"),
+        ])
+        .with_providers(|providers| {
+            providers.add(PolarServiceProvider);
+        })
+}
+
+fn create() -> Application {
+    configure(true, "sandbox").create()
+}
+
+fn create_disabled() -> Application {
+    configure(false, "sandbox").create()
+}
+
+#[test]
+fn verifies_independent_standard_webhooks_golden_vector_and_edge_cases() {
+    // Independent golden vector computed directly via raw HMAC-SHA256 (not our signer).
+    let raw_key = b"super-secret-standard-webhook-key-32b";
+    let whsec = format!("whsec_{}", STANDARD.encode(raw_key));
+    let id = "msg_2KWPBgLlAfxdpx2AI54pPJ85f4W";
+    let ts_str = "1700000000";
+    let body = br#"{"type":"order.paid","data":{"id":"ord_1"}}"#;
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(raw_key).unwrap();
+    mac.update(format!("{id}.{ts_str}.").as_bytes());
+    mac.update(body);
+    let sig = format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()));
+
+    assert_eq!(
+        verify_standard_webhook(&whsec, id, ts_str, &sig, body, 1_700_000_050, 300).unwrap(),
+        1_700_000_000
+    );
+
+    // Same-length 1-byte MAC flip must fail constant-time check.
+    let mut tampered_bytes = sig.as_bytes().to_vec();
+    let last = tampered_bytes.len() - 2;
+    tampered_bytes[last] = if tampered_bytes[last] == b'A' {
+        b'B'
+    } else {
+        b'A'
+    };
+    let tampered = String::from_utf8(tampered_bytes).unwrap();
+    assert!(
+        verify_standard_webhook(&whsec, id, ts_str, &tampered, body, 1_700_000_050, 300).is_err()
+    );
+
+    // Extreme i64::MIN timestamp must never panic (overflow-safe abs_diff).
+    assert!(
+        verify_standard_webhook(
+            &whsec,
+            id,
+            &i64::MIN.to_string(),
+            &sig,
+            body,
+            1_700_000_050,
+            300
+        )
+        .is_err()
+    );
+
+    // Zero tolerance must be rejected (never disables replay protection).
+    assert!(verify_standard_webhook(&whsec, id, ts_str, &sig, body, 1_700_000_050, 0).is_err());
+
+    // Malformed whsec_ and empty keys must be rejected without silent fallback.
+    assert!(decode_webhook_secret("").is_err());
+    assert!(decode_webhook_secret("whsec_").is_err());
+    assert!(decode_webhook_secret("whsec_!!!not-base64!!!").is_err());
+
+    // Strict environment parsing rejects typos like "prod".
+    assert_eq!(
+        PolarEnvironment::parse("sandbox").unwrap(),
+        PolarEnvironment::Sandbox
+    );
+    assert_eq!(
+        PolarEnvironment::parse("production").unwrap(),
+        PolarEnvironment::Production
+    );
+    assert!(PolarEnvironment::parse("prod").is_err());
+    assert!(PolarEnvironment::parse("live").is_err());
+}
+
+#[laravel::test(app = create)]
+async fn verifies_deduplicates_and_rejects_malformed_billing_events(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+
+    let ts = laravel::now().timestamp().as_second();
+    let body = json!({
+        "type": "order.paid",
+        "data": {
+            "id": "ord_999",
+            "customer_id": "cust_1",
+            "customer": { "external_id": "42" },
+            "product_id": "prod_1",
+            "total_amount": 9900,
+            "currency": "usd",
+            "metadata": { "sponsorshipId": "7" }
+        }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_dedup_1",
+        ts,
+        body.as_bytes(),
+    );
+
+    // First delivery dispatches PolarOrderPaid once.
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_dedup_1")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .await
+        .assert_ok();
+    events.assert_dispatched_times::<PolarOrderPaid>(1);
+
+    // Duplicate webhook-id is acknowledged cleanly without re-firing listeners.
+    let dup = app
+        .post("/webhooks/polar")
+        .header("webhook-id", "wh_dedup_1")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body)
+        .await;
+    dup.assert_ok();
+    assert_eq!(dup.json()["duplicate"], true);
+    events.assert_dispatched_times::<PolarOrderPaid>(1);
+
+    // Malformed order.paid missing required currency/amount returns 422 instead of inventing 0/"usd".
+    let malformed = json!({
+        "type": "order.paid",
+        "data": { "id": "ord_broken" }
+    })
+    .to_string();
+    let bad_sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_bad_order",
+        ts,
+        malformed.as_bytes(),
+    );
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_bad_order")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", bad_sig)
+        .header("content-type", "application/json")
+        .body(malformed)
+        .await
+        .assert_status(422);
+
+    // Null-tolerant PolarCustomerState deserializes cleanly.
+    let state_body = json!({
+        "type": "customer.state_changed",
+        "data": {
+            "id": "cust_42",
+            "external_id": "42",
+            "active_subscriptions": null,
+            "granted_benefits": [{ "id": "g1", "benefit_id": "ben_pro_123", "benefit_type": null }]
+        }
+    })
+    .to_string();
+    let state_sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_state_null",
+        ts,
+        state_body.as_bytes(),
+    );
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_state_null")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", state_sig)
+        .header("content-type", "application/json")
+        .body(state_body)
+        .await
+        .assert_ok();
+    events.assert_dispatched_times::<PolarCustomerStateChanged>(1);
+
+    Ok(())
+}
+
+#[laravel::test(app = create_disabled)]
+async fn disabled_polar_rejects_inbound_webhooks_with_404(app: Application) -> laravel::Result<()> {
+    app.post("/webhooks/polar")
+        .body("{}")
+        .await
+        .assert_status(404);
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn client_encodes_external_id_redacts_debug_and_creates_checkout(
+    app: Application,
+) -> laravel::Result<()> {
+    let polar = app.resolve::<PolarClient>().await;
+
+    // Debug output must never leak access token, webhook secret, or portal session URL.
+    let debug_cfg = format!("{:?}", polar.config());
+    assert!(!debug_cfg.contains("polar_oat_secret_test_token"));
+    assert!(!debug_cfg.contains("polar_whs_test_secret_1234"));
+    let portal = CustomerPortalSession {
+        id: "cs_1".into(),
+        customer_portal_url: "https://polar.sh/portal?token=super_secret_portal".into(),
+    };
+    assert!(!format!("{portal:?}").contains("super_secret_portal"));
+
+    // Dot segments and empty external IDs are rejected locally.
+    assert!(polar.customer_state_by_external_id("").await.is_err());
+    assert!(polar.customer_state_by_external_id("..").await.is_err());
+
+    // Fail closed when benefit ID is unset.
+    let mut no_benefit_cfg: PolarConfig = polar.config().clone();
+    no_benefit_cfg.benefit_pro_id_sandbox = None;
+    let strict_client = PolarClient::new(no_benefit_cfg);
+    let sub_only_state: laravel_rust_polar::PolarCustomerState = serde_json::from_value(json!({
+        "id": "cust_sub",
+        "active_subscriptions": [{ "id": "sub_1", "status": "active" }],
+        "granted_benefits": []
+    }))
+    .unwrap();
+    assert!(!strict_client.is_pro_state(&sub_only_state));
+
+    let _fake = client::fake()
+        .with(
+            "https://sandbox-api.polar.sh/v1/checkouts/",
+            client::response().json(json!({
+                "id": "chk_1",
+                "url": "https://sandbox.polar.sh/checkout/chk_1",
+                "status": "open"
+            })),
+        )
+        .with(
+            "https://sandbox-api.polar.sh/v1/customers/external/a%2F..%2Fvictim/state",
+            client::response().json(json!({
+                "id": "cust_encoded",
+                "external_id": "a/../victim",
+                "granted_benefits": [{ "id": "gb_1", "benefit_id": "ben_pro_123" }]
+            })),
+        );
+
+    let session = polar
+        .create_checkout(&CreateCheckoutRequest {
+            products: vec!["prod_1".into()],
+            success_url: Some("https://app.test/ok".into()),
+            external_customer_id: Some("42".into()),
+            metadata: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(session.id, "chk_1");
+
+    // Slashes and `..` in external_id are safely percent-encoded as a single path segment.
+    let state = polar
+        .customer_state_by_external_id("a/../victim")
+        .await?
+        .expect("encoded state");
+    assert!(polar.is_pro_state(&state));
+
+    Ok(())
+}

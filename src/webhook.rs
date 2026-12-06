@@ -51,6 +51,10 @@ pub enum WebhookError {
     #[error("Webhook payload is missing required fields for this event type.")]
     #[status(422)]
     InvalidEventData,
+
+    #[error("Webhook delivery is already in progress; retry shortly.")]
+    #[status(503)]
+    DeliveryInProgress,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,15 +245,49 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
         envelope.data.clone(),
     )?;
 
-    // Atomic duplicate suppression via Laravel's configured cache store (Redis/DB/memory).
-    let dedup_key = format!("polar:webhook:{}:{webhook_id}", env.as_str());
+    // Separate short in-flight lease from completed-delivery marker so a dropped/crashed
+    // handler never swallows retries for 24h and concurrent retries get a retryable 503
+    // rather than a false 200 duplicate acknowledgement before listeners finish.
+    const INFLIGHT_LEASE_SECS: u64 = 60;
+    let done_key = format!("polar:webhook:{}:{webhook_id}", env.as_str());
+    let inflight_key = format!("polar:webhook:inflight:{}:{webhook_id}", env.as_str());
+
+    if cache::get::<bool>(&done_key).await?.unwrap_or(false) {
+        tracing::info!(
+            webhook_id = %webhook_id,
+            event_type = %envelope.event_type,
+            "Skipping duplicate Polar webhook delivery"
+        );
+        return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
+    }
+
     let claimed = cache::add(
-        &dedup_key,
+        &inflight_key,
         true,
-        Duration::from_secs(config.dedup_ttl_seconds()),
+        Duration::from_secs(INFLIGHT_LEASE_SECS),
     )
     .await?;
     if !claimed {
+        if cache::get::<bool>(&done_key).await?.unwrap_or(false) {
+            tracing::info!(
+                webhook_id = %webhook_id,
+                event_type = %envelope.event_type,
+                "Skipping duplicate Polar webhook delivery"
+            );
+            return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
+        }
+        tracing::warn!(
+            webhook_id = %webhook_id,
+            event_type = %envelope.event_type,
+            "Polar webhook delivery already in progress; returning retryable 503"
+        );
+        return Err(WebhookError::DeliveryInProgress.into());
+    }
+
+    // Re-check completion marker after acquiring the in-flight lease to close the narrow race
+    // where a prior delivery finished right before our claim.
+    if cache::get::<bool>(&done_key).await?.unwrap_or(false) {
+        let _ = cache::forget(&inflight_key).await;
         tracing::info!(
             webhook_id = %webhook_id,
             event_type = %envelope.event_type,
@@ -274,16 +312,24 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
     .await;
 
     if let Err(err) = dispatch_result {
-        // Release claim so Polar's retry can reprocess after a transient listener error.
-        let _ = cache::forget(&dedup_key).await;
+        // Release in-flight lease so Polar's retry can reprocess after a transient listener error.
+        let _ = cache::forget(&inflight_key).await;
         tracing::error!(
             webhook_id = %webhook_id,
             event_type = %envelope.event_type,
             error = %err,
-            "Polar webhook listener failed; released dedup claim for retry"
+            "Polar webhook listener failed; released in-flight lease for retry"
         );
         return Err(err);
     }
+
+    cache::put(
+        &done_key,
+        true,
+        Duration::from_secs(config.dedup_ttl_seconds()),
+    )
+    .await?;
+    let _ = cache::forget(&inflight_key).await;
 
     Ok(Json(json!({ "received": true })).into_response())
 }

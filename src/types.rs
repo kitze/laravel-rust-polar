@@ -33,7 +33,7 @@ pub struct CreateCheckoutRequest {
     pub metadata: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CheckoutSession {
     pub id: String,
     pub url: String,
@@ -41,6 +41,17 @@ pub struct CheckoutSession {
     pub status: Option<String>,
     #[serde(default)]
     pub expires_at: Option<String>,
+}
+
+impl fmt::Debug for CheckoutSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckoutSession")
+            .field("id", &self.id)
+            .field("url", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

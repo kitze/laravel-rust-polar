@@ -143,10 +143,19 @@ impl PolarConfig {
     }
 
     pub fn dedup_ttl_seconds(&self) -> u64 {
+        // Deduplication entries must outlive the entire bidirectional replay window
+        // ([-tolerance, +tolerance], i.e. 2 * tolerance + 1) so captured webhooks cannot be
+        // replayed while their signature timestamp is still accepted.
+        let min_ttl = self
+            .tolerance_seconds()
+            .unwrap_or(MAX_WEBHOOK_TOLERANCE_SECS)
+            .saturating_mul(2)
+            .saturating_add(1);
         u64::try_from(self.webhook_dedup_ttl_seconds)
             .ok()
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_WEBHOOK_DEDUP_TTL_SECS)
+            .max(min_ttl)
     }
 
     pub fn access_token(&self) -> Option<&str> {

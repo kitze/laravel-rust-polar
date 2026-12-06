@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
+use laravel::cache;
 use laravel::event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_rust_polar::{
-    CreateCheckoutRequest, CustomerPortalSession, PolarClient, PolarConfig,
-    PolarCustomerStateChanged, PolarEnvironment, PolarOrderPaid, PolarServiceProvider,
+    CheckoutSession, CreateCheckoutRequest, CustomerPortalSession, PolarCheckoutCreated,
+    PolarClient, PolarConfig, PolarCustomerStateChanged, PolarEnvironment, PolarError,
+    PolarMeterEvent, PolarOrderPaid, PolarServiceProvider, PolarWebhookReceived,
     decode_webhook_secret, sign_standard_webhook, verify_standard_webhook,
 };
 use serde_json::json;
@@ -284,6 +287,133 @@ async fn client_encodes_external_id_redacts_debug_and_creates_checkout(
         .await?
         .expect("encoded state");
     assert!(polar.is_pro_state(&state));
+
+    Ok(())
+}
+
+#[test]
+fn dedup_ttl_is_clamped_above_replay_window_and_checkout_debug_redacts_secrets() {
+    let cfg = PolarConfig {
+        webhook_tolerance_seconds: 300,
+        webhook_dedup_ttl_seconds: 5,
+        ..PolarConfig::default()
+    };
+    assert!(cfg.dedup_ttl_seconds() >= 601);
+
+    let session = CheckoutSession {
+        id: "chk_secret".into(),
+        url: "https://buy.polar.sh/polar_cl_super_secret_token".into(),
+        status: Some("open".into()),
+        expires_at: None,
+    };
+    let session_dbg = format!("{session:?}");
+    assert!(!session_dbg.contains("polar_cl_super_secret_token"));
+    assert!(session_dbg.contains("[REDACTED]"));
+
+    let raw_event = PolarWebhookReceived {
+        webhook_id: "wh_1".into(),
+        webhook_timestamp: 1_700_000_000,
+        event_type: "checkout.created".into(),
+        data: json!({ "client_secret": "polar_cs_secret_999" }),
+    };
+    assert!(!format!("{raw_event:?}").contains("polar_cs_secret_999"));
+
+    let co_event = PolarCheckoutCreated {
+        webhook_id: "wh_1".into(),
+        webhook_timestamp: 1_700_000_000,
+        data: json!({ "client_secret": "polar_cs_secret_999" }),
+    };
+    assert!(!format!("{co_event:?}").contains("polar_cs_secret_999"));
+}
+
+#[laravel::test(app = create)]
+async fn inflight_webhook_returns_retryable_503_and_partial_ingest_reports_progress(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+    let ts = laravel::now().timestamp().as_second();
+    let body = json!({
+        "type": "order.paid",
+        "data": {
+            "id": "ord_inflight",
+            "total_amount": 5000,
+            "currency": "usd"
+        }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_inflight_1",
+        ts,
+        body.as_bytes(),
+    );
+
+    // Simulate another worker currently holding the in-flight lease (not yet completed).
+    let inflight_key = "polar:webhook:inflight:sandbox:wh_inflight_1";
+    cache::add(inflight_key, true, Duration::from_secs(60)).await?;
+
+    // Retry while in-flight MUST return retryable 503 (NOT false 200 duplicate).
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_inflight_1")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .await
+        .assert_status(503);
+    events.assert_dispatched_times::<PolarOrderPaid>(0);
+
+    // Once the in-flight lease clears/expires (without completion marker), retry succeeds!
+    cache::forget(inflight_key).await?;
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_inflight_1")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body)
+        .await
+        .assert_ok();
+    events.assert_dispatched_times::<PolarOrderPaid>(1);
+
+    // Multi-chunk ingest_events reports exact committed prefix when a later chunk fails.
+    let polar = app.resolve::<PolarClient>().await;
+    let _http = client::fake().with(
+        "https://sandbox-api.polar.sh/v1/events/ingest",
+        client::sequence()
+            .push(client::response().status(200).json(json!({ "inserted": 100 })))
+            .push(
+                client::response()
+                    .status(429)
+                    .header("retry-after", "12")
+                    .body("rate limited"),
+            ),
+    );
+    let batch: Vec<PolarMeterEvent> = (0..105)
+        .map(|i| PolarMeterEvent {
+            name: "ai.gen".into(),
+            external_customer_id: "usr_1".into(),
+            external_id: Some(format!("evt_{i}")),
+            timestamp: None,
+            metadata: BTreeMap::new(),
+        })
+        .collect();
+
+    let err = polar
+        .ingest_events(&batch)
+        .await
+        .expect_err("second chunk should fail with PartialIngest");
+    let polar_err = err
+        .downcast_ref::<PolarError>()
+        .expect("error must be PolarError");
+    assert!(matches!(
+        polar_err,
+        PolarError::PartialIngest {
+            ingested: 100,
+            total: 105,
+            status: Some(429),
+            retry_after_secs: Some(12),
+        }
+    ));
 
     Ok(())
 }

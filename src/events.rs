@@ -1,10 +1,12 @@
+use std::fmt;
+
 use laravel::event::Event;
 use serde_json::Value;
 
 use crate::types::PolarCustomerState;
 
 /// Dispatched for every verified, non-duplicate Polar webhook delivery.
-#[derive(Debug, Clone, Event)]
+#[derive(Clone, Event)]
 pub struct PolarWebhookReceived {
     pub webhook_id: String,
     pub webhook_timestamp: i64,
@@ -12,11 +14,32 @@ pub struct PolarWebhookReceived {
     pub data: Value,
 }
 
-#[derive(Debug, Clone, Event)]
+impl fmt::Debug for PolarWebhookReceived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolarWebhookReceived")
+            .field("webhook_id", &self.webhook_id)
+            .field("webhook_timestamp", &self.webhook_timestamp)
+            .field("event_type", &self.event_type)
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Event)]
 pub struct PolarCheckoutCreated {
     pub webhook_id: String,
     pub webhook_timestamp: i64,
     pub data: Value,
+}
+
+impl fmt::Debug for PolarCheckoutCreated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolarCheckoutCreated")
+            .field("webhook_id", &self.webhook_id)
+            .field("webhook_timestamp", &self.webhook_timestamp)
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Event)]

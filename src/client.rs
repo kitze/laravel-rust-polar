@@ -50,6 +50,15 @@ pub enum PolarError {
         operation: &'static str,
         status: u16,
     },
+
+    #[error("Polar event ingestion partially succeeded ({ingested}/{total} events ingested) before failing.")]
+    #[status(502)]
+    PartialIngest {
+        ingested: usize,
+        total: usize,
+        status: Option<u16>,
+        retry_after_secs: Option<u64>,
+    },
 }
 
 #[derive(Clone)]
@@ -194,14 +203,60 @@ impl PolarClient {
 
         let (base, token) = self.require_base_and_token()?;
         let url = format!("{base}/events/ingest");
+        let total = events.len();
+        let mut ingested = 0usize;
+
         for chunk in events.chunks(100) {
-            let response = client::post(&url)
+            let response = match client::post(&url)
                 .token(token)
                 .accept_json()
                 .json(&IngestEventsBody { events: chunk })
-                .await?;
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if ingested > 0 {
+                        tracing::error!(
+                            ingested,
+                            total,
+                            error = %err,
+                            "Polar ingest_events transport failed mid-batch"
+                        );
+                        return Err(PolarError::PartialIngest {
+                            ingested,
+                            total,
+                            status: None,
+                            retry_after_secs: None,
+                        }
+                        .into());
+                    }
+                    return Err(err.into());
+                }
+            };
 
-            Self::ensure_success("ingest_events", &response)?;
+            if let Err(err) = Self::ensure_success("ingest_events", &response) {
+                if ingested > 0 {
+                    let (status, retry_after_secs) = match &err {
+                        PolarError::Unauthorized => (Some(response.status().as_u16()), None),
+                        PolarError::UnprocessableEntity => (Some(422), None),
+                        PolarError::RateLimited { retry_after_secs } => {
+                            (Some(429), *retry_after_secs)
+                        }
+                        PolarError::ApiError { status, .. } => (Some(*status), None),
+                        _ => (Some(response.status().as_u16()), None),
+                    };
+                    return Err(PolarError::PartialIngest {
+                        ingested,
+                        total,
+                        status,
+                        retry_after_secs,
+                    }
+                    .into());
+                }
+                return Err(err.into());
+            }
+
+            ingested += chunk.len();
         }
 
         Ok(())

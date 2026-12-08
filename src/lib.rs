@@ -25,8 +25,8 @@ pub use crate::types::{
     PolarCustomerState, PolarGrantedBenefit, PolarMeterEvent, PolarSubscription,
 };
 pub use crate::webhook::{
-    WebhookError, decode_webhook_secret, sign_standard_webhook, try_sign_standard_webhook,
-    verify_standard_webhook,
+    WebhookError, candidate_webhook_keys, decode_webhook_secret, sign_standard_webhook,
+    try_sign_standard_webhook, verify_standard_webhook,
 };
 
 pub struct PolarServiceProvider;

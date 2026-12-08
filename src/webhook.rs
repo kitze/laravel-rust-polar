@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::cache;
 use laravel::config::Section;
@@ -72,6 +72,41 @@ enum ParsedTypedEvent {
     SubscriptionCanceled(PolarSubscriptionCanceled),
     SubscriptionRevoked(PolarSubscriptionRevoked),
     Unknown,
+}
+
+/// Returns all valid HMAC key derivations for a webhook secret:
+/// - Polar's official `@polar-sh/sdk/webhooks` behavior: raw UTF-8 bytes of the full secret
+///   string (including `whsec_...` tokens that Polar emits as unpadded/raw strings and signs via
+///   `new Webhook(Buffer.from(secret, "utf-8").toString("base64"))`), plus `polar_whs_...`.
+/// - Standard Webhooks `whsec_<base64>` behavior: decoded key bytes when the suffix is valid
+///   padded or unpadded Base64.
+///
+/// Rejects empty secrets and bare `"whsec_"` without fallback.
+pub fn candidate_webhook_keys(secret: &str) -> Result<Vec<Vec<u8>>, WebhookError> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err(WebhookError::Unconfigured);
+    }
+    let mut keys = Vec::with_capacity(2);
+    if let Some(encoded) = trimmed.strip_prefix("whsec_") {
+        let encoded_trimmed = encoded.trim();
+        if encoded_trimmed.is_empty() {
+            return Err(WebhookError::Unconfigured);
+        }
+        keys.push(trimmed.as_bytes().to_vec());
+        let decoded = STANDARD
+            .decode(encoded_trimmed)
+            .or_else(|_| STANDARD_NO_PAD.decode(encoded_trimmed.trim_end_matches('=')));
+        if let Ok(decoded_bytes) = decoded
+            && !decoded_bytes.is_empty()
+            && decoded_bytes.as_slice() != trimmed.as_bytes()
+        {
+            keys.push(decoded_bytes);
+        }
+    } else {
+        keys.push(trimmed.as_bytes().to_vec());
+    }
+    Ok(keys)
 }
 
 /// Strictly decodes a Standard Webhooks (`whsec_<base64>`) or Polar raw (`polar_whs_...`) secret.
@@ -170,17 +205,28 @@ pub fn verify_standard_webhook(
         return Err(WebhookError::InvalidTimestamp);
     }
 
-    let key = decode_webhook_secret(secret)?;
-    let expected = sign_raw_timestamp(&key, webhook_id, ts_raw, body);
-    let expected_sig = expected.strip_prefix("v1,").unwrap_or(&expected).as_bytes();
+    let keys = candidate_webhook_keys(secret)?;
+    let expected_sigs: Vec<Vec<u8>> = keys
+        .iter()
+        .map(|key| {
+            let expected = sign_raw_timestamp(key, webhook_id, ts_raw, body);
+            expected
+                .strip_prefix("v1,")
+                .unwrap_or(&expected)
+                .as_bytes()
+                .to_vec()
+        })
+        .collect();
 
     let matched = signature_header
         .split_whitespace()
         .filter_map(|part| part.strip_prefix("v1,"))
         .any(|candidate| {
             let candidate_bytes = candidate.as_bytes();
-            candidate_bytes.len() == expected_sig.len()
-                && bool::from(candidate_bytes.ct_eq(expected_sig))
+            expected_sigs.iter().any(|expected_sig| {
+                candidate_bytes.len() == expected_sig.len()
+                    && bool::from(candidate_bytes.ct_eq(expected_sig))
+            })
         });
 
     if matched {

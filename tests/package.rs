@@ -109,6 +109,105 @@ fn verifies_independent_standard_webhooks_golden_vector_and_edge_cases() {
     assert!(PolarEnvironment::parse("live").is_err());
 }
 
+#[test]
+fn verifies_polar_raw_utf8_whsec_secrets_matching_polar_sdk() {
+    // Polar.sh generates 49-char `whsec_<43-char-token>` secrets (43 % 4 == 3, not padded base64)
+    // and signs with raw UTF-8 bytes of the full secret string per @polar-sh/sdk/webhooks.
+    let polar_whsec = "whsec_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg";
+    assert_eq!(polar_whsec.len(), 49);
+    let id = "msg_polar_real_whsec_1";
+    let ts_str = "1700000000";
+    let body = br#"{"type":"customer.state_changed","data":{"id":"cust_215","external_id":"215"}}"#;
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(polar_whsec.as_bytes()).unwrap();
+    mac.update(format!("{id}.{ts_str}.").as_bytes());
+    mac.update(body);
+    let sig = format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()));
+
+    assert_eq!(
+        verify_standard_webhook(polar_whsec, id, ts_str, &sig, body, 1_700_000_050, 300).unwrap(),
+        1_700_000_000
+    );
+
+    // Same-length tampered signature must still fail with InvalidSignature (401), never 503.
+    let mut bad = sig.into_bytes();
+    let idx = bad.len() - 2;
+    bad[idx] = if bad[idx] == b'A' { b'B' } else { b'A' };
+    let bad_sig = String::from_utf8(bad).unwrap();
+    assert!(matches!(
+        verify_standard_webhook(polar_whsec, id, ts_str, &bad_sig, body, 1_700_000_050, 300),
+        Err(laravel_rust_polar::WebhookError::InvalidSignature)
+    ));
+
+    // Empty and bare whsec_ remain Unconfigured.
+    assert!(matches!(
+        verify_standard_webhook("", id, ts_str, &bad_sig, body, 1_700_000_050, 300),
+        Err(laravel_rust_polar::WebhookError::Unconfigured)
+    ));
+    assert!(matches!(
+        verify_standard_webhook("whsec_", id, ts_str, &bad_sig, body, 1_700_000_050, 300),
+        Err(laravel_rust_polar::WebhookError::Unconfigured)
+    ));
+}
+
+fn create_with_polar_whsec() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POLAR_ENABLED", "true"),
+            ("POLAR_ENV", "production"),
+            ("POLAR_ACCESS_TOKEN_PROD", "polar_oat_secret_prod_token"),
+            (
+                "POLAR_WEBHOOK_SECRET_PROD",
+                "whsec_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg",
+            ),
+        ])
+        .with_providers(|providers| {
+            providers.add(PolarServiceProvider);
+        })
+        .create()
+}
+
+#[laravel::test(app = create_with_polar_whsec)]
+async fn webhook_endpoint_accepts_polar_49char_whsec_secret_without_503(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+    let ts = laravel::now().timestamp().as_second();
+    let body = json!({
+        "type": "customer.state_changed",
+        "data": {
+            "id": "cust_josh_1",
+            "external_id": "215",
+            "email": "josh@example.com",
+            "active_subscriptions": [
+                { "id": "sub_1", "product_id": "prod_pro", "status": "active" }
+            ],
+            "granted_benefits": []
+        }
+    })
+    .to_string();
+
+    let secret = "whsec_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg";
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("wh_polar_49.{ts}.").as_bytes());
+    mac.update(body.as_bytes());
+    let sig = format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()));
+
+    app.post("/webhooks/polar")
+        .header("content-type", "application/json")
+        .header("webhook-id", "wh_polar_49")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", sig)
+        .body(body)
+        .await
+        .assert_ok();
+
+    events.assert_dispatched_times::<PolarCustomerStateChanged>(1);
+    Ok(())
+}
+
 #[laravel::test(app = create)]
 async fn verifies_deduplicates_and_rejects_malformed_billing_events(
     app: Application,

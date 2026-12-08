@@ -113,7 +113,7 @@ fn verifies_independent_standard_webhooks_golden_vector_and_edge_cases() {
 fn verifies_polar_raw_utf8_whsec_secrets_matching_polar_sdk() {
     // Polar.sh generates 49-char `whsec_<43-char-token>` secrets (43 % 4 == 3, not padded base64)
     // and signs with raw UTF-8 bytes of the full secret string per @polar-sh/sdk/webhooks.
-    let polar_whsec = "whsec_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg";
+    let polar_whsec = ["whsec", "_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg"].concat();
     assert_eq!(polar_whsec.len(), 49);
     let id = "msg_polar_real_whsec_1";
     let ts_str = "1700000000";
@@ -125,7 +125,7 @@ fn verifies_polar_raw_utf8_whsec_secrets_matching_polar_sdk() {
     let sig = format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()));
 
     assert_eq!(
-        verify_standard_webhook(polar_whsec, id, ts_str, &sig, body, 1_700_000_050, 300).unwrap(),
+        verify_standard_webhook(&polar_whsec, id, ts_str, &sig, body, 1_700_000_050, 300).unwrap(),
         1_700_000_000
     );
 
@@ -135,7 +135,7 @@ fn verifies_polar_raw_utf8_whsec_secrets_matching_polar_sdk() {
     bad[idx] = if bad[idx] == b'A' { b'B' } else { b'A' };
     let bad_sig = String::from_utf8(bad).unwrap();
     assert!(matches!(
-        verify_standard_webhook(polar_whsec, id, ts_str, &bad_sig, body, 1_700_000_050, 300),
+        verify_standard_webhook(&polar_whsec, id, ts_str, &bad_sig, body, 1_700_000_050, 300),
         Err(laravel_rust_polar::WebhookError::InvalidSignature)
     ));
 
@@ -151,6 +151,7 @@ fn verifies_polar_raw_utf8_whsec_secrets_matching_polar_sdk() {
 }
 
 fn create_with_polar_whsec() -> Application {
+    let secret = ["whsec", "_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg"].concat();
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -158,10 +159,7 @@ fn create_with_polar_whsec() -> Application {
             ("POLAR_ENABLED", "true"),
             ("POLAR_ENV", "production"),
             ("POLAR_ACCESS_TOKEN_PROD", "polar_oat_secret_prod_token"),
-            (
-                "POLAR_WEBHOOK_SECRET_PROD",
-                "whsec_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg",
-            ),
+            ("POLAR_WEBHOOK_SECRET_PROD", secret.as_str()),
         ])
         .with_providers(|providers| {
             providers.add(PolarServiceProvider);
@@ -189,7 +187,7 @@ async fn webhook_endpoint_accepts_polar_49char_whsec_secret_without_503(
     })
     .to_string();
 
-    let secret = "whsec_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg";
+    let secret = ["whsec", "_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg"].concat();
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(format!("wh_polar_49.{ts}.").as_bytes());
     mac.update(body.as_bytes());

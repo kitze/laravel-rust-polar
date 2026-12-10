@@ -12,6 +12,7 @@ use crate::types::{
 };
 
 const MAX_LOGGED_BODY_CHARS: usize = 256;
+const POLAR_VERSION_HEADER: &str = "Polar-Version";
 
 #[derive(Debug, thiserror::Error, Status)]
 #[non_exhaustive]
@@ -127,6 +128,7 @@ impl PolarClient {
         let url = format!("{base}/checkouts/");
         let response = client::post(&url)
             .token(token)
+            .header(POLAR_VERSION_HEADER, self.config.api_version())
             .accept_json()
             .json(request)
             .await?;
@@ -161,6 +163,7 @@ impl PolarClient {
 
         let response = client::get(parsed.as_str())
             .token(token)
+            .header(POLAR_VERSION_HEADER, self.config.api_version())
             .accept_json()
             .await?;
 
@@ -186,6 +189,7 @@ impl PolarClient {
         let url = format!("{base}/customer-sessions/");
         let response = client::post(&url)
             .token(token)
+            .header(POLAR_VERSION_HEADER, self.config.api_version())
             .accept_json()
             .json(&PortalSessionBody {
                 external_customer_id: trimmed,
@@ -209,6 +213,7 @@ impl PolarClient {
         for chunk in events.chunks(100) {
             let response = match client::post(&url)
                 .token(token)
+                .header(POLAR_VERSION_HEADER, self.config.api_version())
                 .accept_json()
                 .json(&IngestEventsBody { events: chunk })
                 .await

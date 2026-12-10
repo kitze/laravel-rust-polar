@@ -15,7 +15,7 @@ use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
 
 pub use crate::client::{PolarClient, PolarError};
-pub use crate::config::{PolarConfig, PolarEnvironment};
+pub use crate::config::{DEFAULT_API_VERSION, PolarConfig, PolarEnvironment};
 pub use crate::events::{
     PolarCheckoutCreated, PolarCustomerStateChanged, PolarOrderPaid, PolarOrderRefunded,
     PolarSubscriptionCanceled, PolarSubscriptionRevoked, PolarWebhookReceived,

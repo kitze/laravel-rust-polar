@@ -10,11 +10,11 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_rust_polar::{
-    CheckoutSession, CreateCheckoutRequest, CustomerPortalSession, MAX_WEBHOOK_ID_LEN,
-    PolarCheckoutCreated, PolarClient, PolarConfig, PolarCustomerStateChanged, PolarEnvironment,
-    PolarError, PolarMeterEvent, PolarOrderPaid, PolarServiceProvider, PolarWebhookReceived,
-    WebhookError, decode_webhook_secret, sign_standard_webhook, try_sign_standard_webhook,
-    verify_standard_webhook,
+    CheckoutSession, CreateCheckoutRequest, CustomerPortalSession, DEFAULT_API_VERSION,
+    MAX_WEBHOOK_ID_LEN, PolarCheckoutCreated, PolarClient, PolarConfig, PolarCustomerStateChanged,
+    PolarEnvironment, PolarError, PolarMeterEvent, PolarOrderPaid, PolarServiceProvider,
+    PolarWebhookReceived, WebhookError, decode_webhook_secret, sign_standard_webhook,
+    try_sign_standard_webhook, verify_standard_webhook,
 };
 use serde_json::json;
 use sha2::Sha256;
@@ -627,6 +627,128 @@ async fn inflight_webhook_returns_retryable_503_and_partial_ingest_reports_progr
             retry_after_secs: Some(12),
         }
     ));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn client_sends_polar_version_header_on_all_outbound_requests(
+    app: Application,
+) -> laravel::Result<()> {
+    assert_eq!(DEFAULT_API_VERSION, "2026-10");
+    assert_eq!(PolarConfig::default().api_version(), DEFAULT_API_VERSION);
+
+    let blank_cfg = PolarConfig {
+        api_version: "   ".into(),
+        ..PolarConfig::default()
+    };
+    assert_eq!(blank_cfg.api_version(), DEFAULT_API_VERSION);
+
+    let polar = app.resolve::<PolarClient>().await;
+    let fake = client::fake()
+        .with(
+            "https://sandbox-api.polar.sh/v1/checkouts/",
+            client::response().json(json!({
+                "id": "chk_ver_1",
+                "url": "https://sandbox.polar.sh/checkout/chk_ver_1",
+                "status": "open"
+            })),
+        )
+        .with(
+            "https://sandbox-api.polar.sh/v1/customers/external/usr_ver_1/state",
+            client::response().json(json!({
+                "id": "cust_ver_1",
+                "external_id": "usr_ver_1",
+                "granted_benefits": []
+            })),
+        )
+        .with(
+            "https://sandbox-api.polar.sh/v1/customer-sessions/",
+            client::response().json(json!({
+                "id": "cs_ver_1",
+                "customer_portal_url": "https://sandbox.polar.sh/portal/cs_ver_1"
+            })),
+        )
+        .with(
+            "https://sandbox-api.polar.sh/v1/events/ingest",
+            client::response().json(json!({ "inserted": 1 })),
+        );
+
+    polar
+        .create_checkout(&CreateCheckoutRequest {
+            products: vec!["prod_ver".into()],
+            ..Default::default()
+        })
+        .await?;
+    polar.customer_state_by_external_id("usr_ver_1").await?;
+    polar.create_customer_portal_session("usr_ver_1").await?;
+    polar
+        .ingest_events(&[PolarMeterEvent {
+            name: "usage.ping".into(),
+            external_customer_id: "usr_ver_1".into(),
+            external_id: Some("evt_ver_1".into()),
+            timestamp: None,
+            metadata: BTreeMap::new(),
+        }])
+        .await?;
+
+    fake.assert_sent_count(4);
+    for request in fake.sent() {
+        assert!(
+            request.has_header("Polar-Version", DEFAULT_API_VERSION),
+            "expected Polar-Version: {DEFAULT_API_VERSION} on {} {}, got {:?}",
+            request.method(),
+            request.url(),
+            request.header("Polar-Version"),
+        );
+    }
+
+    // Custom api_version override on PolarConfig is honored.
+    let mut custom_cfg = polar.config().clone();
+    custom_cfg.api_version = "2027-01".into();
+    let custom_client = PolarClient::new(custom_cfg);
+    custom_client
+        .create_customer_portal_session("usr_ver_1")
+        .await?;
+
+    fake.assert_sent_count(5);
+    let last = fake.sent().pop().expect("fifth request");
+    assert!(last.has_header("Polar-Version", "2027-01"));
+
+    Ok(())
+}
+
+fn create_with_custom_api_version() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POLAR_ENABLED", "true"),
+            ("POLAR_ENV", "sandbox"),
+            ("POLAR_ACCESS_TOKEN_SANDBOX", "polar_oat_secret_test_token"),
+            ("POLAR_API_VERSION", "2027-01"),
+        ])
+        .with_providers(|providers| {
+            providers.add(PolarServiceProvider);
+        })
+        .create()
+}
+
+#[laravel::test(app = create_with_custom_api_version)]
+async fn client_honors_polar_api_version_env_override(app: Application) -> laravel::Result<()> {
+    let polar = app.resolve::<PolarClient>().await;
+    assert_eq!(polar.config().api_version(), "2027-01");
+
+    let fake = client::fake().with(
+        "https://sandbox-api.polar.sh/v1/customer-sessions/",
+        client::response().json(json!({
+            "id": "cs_env_1",
+            "customer_portal_url": "https://sandbox.polar.sh/portal/cs_env_1"
+        })),
+    );
+
+    polar.create_customer_portal_session("usr_env_1").await?;
+    fake.assert_sent(|req| req.has_header("Polar-Version", "2027-01"));
 
     Ok(())
 }

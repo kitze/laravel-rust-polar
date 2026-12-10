@@ -2,6 +2,7 @@ use std::fmt;
 
 use laravel::config::Section;
 
+pub const DEFAULT_API_VERSION: &str = "2026-10";
 pub const MIN_WEBHOOK_TOLERANCE_SECS: u64 = 1;
 pub const MAX_WEBHOOK_TOLERANCE_SECS: u64 = 3600;
 pub const DEFAULT_WEBHOOK_DEDUP_TTL_SECS: u64 = 86_400;
@@ -76,6 +77,9 @@ pub struct PolarConfig {
 
     #[env("POLAR_API_BASE_URL")]
     pub api_base_url_override: Option<String>,
+
+    #[env("POLAR_API_VERSION", default = "2026-10")]
+    pub api_version: String,
 }
 
 impl fmt::Debug for PolarConfig {
@@ -104,6 +108,7 @@ impl fmt::Debug for PolarConfig {
             .field("webhook_path", &self.webhook_path)
             .field("webhook_tolerance_seconds", &self.webhook_tolerance_seconds)
             .field("webhook_dedup_ttl_seconds", &self.webhook_dedup_ttl_seconds)
+            .field("api_version", &self.api_version)
             .finish()
     }
 }
@@ -127,6 +132,15 @@ impl PolarConfig {
             return Ok(custom.trim_end_matches('/'));
         }
         Ok(self.environment()?.api_base_url())
+    }
+
+    pub fn api_version(&self) -> &str {
+        let trimmed = self.api_version.trim();
+        if trimmed.is_empty() {
+            DEFAULT_API_VERSION
+        } else {
+            trimmed
+        }
     }
 
     pub fn tolerance_seconds(&self) -> Result<u64, String> {

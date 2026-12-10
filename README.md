@@ -244,6 +244,7 @@ Application::configure()
 | `POLAR_WEBHOOK_PATH` | `/webhooks/polar` | Mounted POST webhook path. |
 | `POLAR_WEBHOOK_TOLERANCE_SECONDS` | `300` | Replay window (1..=3600s). |
 | `POLAR_WEBHOOK_DEDUP_TTL_SECONDS` | `86400` | Cache TTL for `webhook-id` deduplication. |
+| `POLAR_API_VERSION` | `2026-10` | Pinned `Polar-Version` header value sent on all outbound API requests. |
 
 ## License
 

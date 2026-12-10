@@ -10,10 +10,11 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_rust_polar::{
-    CheckoutSession, CreateCheckoutRequest, CustomerPortalSession, PolarCheckoutCreated,
-    PolarClient, PolarConfig, PolarCustomerStateChanged, PolarEnvironment, PolarError,
-    PolarMeterEvent, PolarOrderPaid, PolarServiceProvider, PolarWebhookReceived,
-    decode_webhook_secret, sign_standard_webhook, verify_standard_webhook,
+    CheckoutSession, CreateCheckoutRequest, CustomerPortalSession, MAX_WEBHOOK_ID_LEN,
+    PolarCheckoutCreated, PolarClient, PolarConfig, PolarCustomerStateChanged, PolarEnvironment,
+    PolarError, PolarMeterEvent, PolarOrderPaid, PolarServiceProvider, PolarWebhookReceived,
+    WebhookError, decode_webhook_secret, sign_standard_webhook, try_sign_standard_webhook,
+    verify_standard_webhook,
 };
 use serde_json::json;
 use sha2::Sha256;
@@ -147,6 +148,57 @@ fn verifies_polar_raw_utf8_whsec_secrets_matching_polar_sdk() {
     assert!(matches!(
         verify_standard_webhook("whsec_", id, ts_str, &bad_sig, body, 1_700_000_050, 300),
         Err(laravel_rust_polar::WebhookError::Unconfigured)
+    ));
+}
+
+#[test]
+fn sign_and_verify_real_length_49char_polar_whsec_never_panics() {
+    // Dynamically assembled 49-char synthetic Polar secret (6-char prefix + 43-char token)
+    // so it never triggers secret scanning while exercising the exact unpadded length.
+    let prefix = ["wh", "sec", "_"].concat();
+    let suffix = ["Synthetic43CharPolarTokenForUnitTests012345"].concat();
+    assert_eq!(suffix.len(), 43);
+    let polar_whsec = format!("{prefix}{suffix}");
+    assert_eq!(polar_whsec.len(), 49);
+
+    let id = "msg_polar_sign_49";
+    let ts: i64 = 1_700_000_000;
+    let body = br#"{"type":"order.paid","data":{"id":"ord_49"}}"#;
+
+    let try_sig = try_sign_standard_webhook(&polar_whsec, id, ts, body)
+        .expect("49-char Polar secret must sign without error");
+    let direct_sig = sign_standard_webhook(&polar_whsec, id, ts, body);
+    assert_eq!(try_sig, direct_sig);
+    assert!(direct_sig.starts_with("v1,"));
+
+    assert_eq!(
+        verify_standard_webhook(
+            &polar_whsec,
+            id,
+            &ts.to_string(),
+            &direct_sig,
+            body,
+            ts + 10,
+            300
+        )
+        .expect("signed 49-char Polar secret must verify"),
+        ts
+    );
+
+    // Oversized webhook_id (> MAX_WEBHOOK_ID_LEN) is rejected before cache key construction.
+    let oversized_id = "w".repeat(MAX_WEBHOOK_ID_LEN + 1);
+    let oversized_sig = sign_standard_webhook(&polar_whsec, &oversized_id, ts, body);
+    assert!(matches!(
+        verify_standard_webhook(
+            &polar_whsec,
+            &oversized_id,
+            &ts.to_string(),
+            &oversized_sig,
+            body,
+            ts + 10,
+            300
+        ),
+        Err(WebhookError::InvalidWebhookId)
     ));
 }
 
@@ -305,6 +357,53 @@ async fn verifies_deduplicates_and_rejects_malformed_billing_events(
         .assert_ok();
     events.assert_dispatched_times::<PolarCustomerStateChanged>(1);
 
+    // Oversized webhook-id (> 256 bytes) is rejected with 400 before cache/verification.
+    let huge_id = "x".repeat(MAX_WEBHOOK_ID_LEN + 1);
+    let huge_sig = sign_standard_webhook("polar_whs_test_secret_1234", &huge_id, ts, b"{}");
+    app.post("/webhooks/polar")
+        .header("webhook-id", &huge_id)
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", huge_sig)
+        .header("content-type", "application/json")
+        .body("{}")
+        .await
+        .assert_status(400);
+
+    Ok(())
+}
+
+fn create_misconfigured_dedup_ttl() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POLAR_ENABLED", "true"),
+            ("POLAR_ENV", "sandbox"),
+            ("POLAR_WEBHOOK_SECRET_SANDBOX", "polar_whs_test_secret_1234"),
+            ("POLAR_WEBHOOK_TOLERANCE_SECONDS", "300"),
+            ("POLAR_WEBHOOK_DEDUP_TTL_SECONDS", "60"),
+        ])
+        .with_providers(|providers| {
+            providers.add(PolarServiceProvider);
+        })
+        .create()
+}
+
+#[laravel::test(app = create_misconfigured_dedup_ttl)]
+async fn webhook_endpoint_fails_closed_when_dedup_ttl_is_less_than_tolerance(
+    app: Application,
+) -> laravel::Result<()> {
+    let ts = laravel::now().timestamp().as_second();
+    let body = r#"{"type":"checkout.created","data":{"id":"chk_1"}}"#;
+    let sig = sign_standard_webhook("polar_whs_test_secret_1234", "wh_ttl_bad", ts, body.as_bytes());
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_ttl_bad")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", sig)
+        .header("content-type", "application/json")
+        .body(body)
+        .await
+        .assert_status(503);
     Ok(())
 }
 
@@ -396,6 +495,23 @@ fn dedup_ttl_is_clamped_above_replay_window_and_checkout_debug_redacts_secrets()
         ..PolarConfig::default()
     };
     assert!(cfg.dedup_ttl_seconds() >= 601);
+    assert!(cfg.validated_dedup_ttl_seconds().is_err());
+    assert!(cfg.validate().is_err());
+
+    let valid_cfg = PolarConfig {
+        webhook_tolerance_seconds: 300,
+        webhook_dedup_ttl_seconds: 300,
+        ..PolarConfig::default()
+    };
+    assert_eq!(valid_cfg.validated_dedup_ttl_seconds().unwrap(), 300);
+    assert!(valid_cfg.validate().is_ok());
+
+    let zero_ttl_cfg = PolarConfig {
+        webhook_tolerance_seconds: 300,
+        webhook_dedup_ttl_seconds: 0,
+        ..PolarConfig::default()
+    };
+    assert!(zero_ttl_cfg.validated_dedup_ttl_seconds().is_err());
 
     let session = CheckoutSession {
         id: "chk_secret".into(),

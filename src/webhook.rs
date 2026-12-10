@@ -21,6 +21,9 @@ use crate::types::PolarCustomerState;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Maximum accepted length (in bytes) of the `webhook-id` header before building cache keys.
+pub const MAX_WEBHOOK_ID_LEN: usize = 256;
+
 #[derive(Debug, thiserror::Error, Status)]
 #[non_exhaustive]
 pub enum WebhookError {
@@ -35,6 +38,10 @@ pub enum WebhookError {
     #[error("Missing required Standard Webhooks headers.")]
     #[status(400)]
     MissingHeaders,
+
+    #[error("Webhook ID header is invalid or exceeds the maximum allowed length.")]
+    #[status(400)]
+    InvalidWebhookId,
 
     #[error("Webhook timestamp is invalid or outside the allowed replay window.")]
     #[status(400)]
@@ -168,13 +175,25 @@ pub fn try_sign_standard_webhook(
     timestamp: i64,
     body: &[u8],
 ) -> Result<String, WebhookError> {
-    let key = decode_webhook_secret(secret)?;
+    let keys = candidate_webhook_keys(secret)?;
+    let primary_key = keys.first().ok_or(WebhookError::Unconfigured)?;
     Ok(sign_raw_timestamp(
-        &key,
+        primary_key,
         webhook_id,
         &timestamp.to_string(),
         body,
     ))
+}
+
+fn validate_webhook_id(raw: &str) -> Result<&str, WebhookError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(WebhookError::MissingHeaders);
+    }
+    if trimmed.len() > MAX_WEBHOOK_ID_LEN || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(WebhookError::InvalidWebhookId);
+    }
+    Ok(trimmed)
 }
 
 /// Verify a Standard Webhooks signature header against the exact raw request body.
@@ -188,9 +207,7 @@ pub fn verify_standard_webhook(
     now_unix: i64,
     tolerance_seconds: u64,
 ) -> Result<i64, WebhookError> {
-    if webhook_id.trim().is_empty() {
-        return Err(WebhookError::MissingHeaders);
-    }
+    validate_webhook_id(webhook_id)?;
     if !(MIN_WEBHOOK_TOLERANCE_SECS..=MAX_WEBHOOK_TOLERANCE_SECS).contains(&tolerance_seconds) {
         return Err(WebhookError::Unconfigured);
     }
@@ -251,15 +268,17 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
         tracing::error!(error = %err, "Invalid POLAR_WEBHOOK_TOLERANCE_SECONDS");
         WebhookError::Unconfigured
     })?;
+    config.validated_dedup_ttl_seconds().map_err(|err| {
+        tracing::error!(error = %err, "Invalid POLAR_WEBHOOK_DEDUP_TTL_SECONDS");
+        WebhookError::Unconfigured
+    })?;
     let secret = config.webhook_secret().ok_or(WebhookError::Unconfigured)?;
 
     let body = request.content().ok_or(WebhookError::InvalidPayload)?;
-    let webhook_id = request
+    let raw_webhook_id = request
         .header("webhook-id")
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .ok_or(WebhookError::MissingHeaders)?
-        .to_owned();
+        .ok_or(WebhookError::MissingHeaders)?;
+    let webhook_id = validate_webhook_id(raw_webhook_id)?.to_owned();
     let timestamp_header = request
         .header("webhook-timestamp")
         .ok_or(WebhookError::MissingHeaders)?;

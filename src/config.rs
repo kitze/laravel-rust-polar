@@ -142,6 +142,30 @@ impl PolarConfig {
         Ok(secs)
     }
 
+    pub fn validated_dedup_ttl_seconds(&self) -> Result<u64, String> {
+        let tolerance = self.tolerance_seconds()?;
+        let ttl = u64::try_from(self.webhook_dedup_ttl_seconds).map_err(|_| {
+            "POLAR_WEBHOOK_DEDUP_TTL_SECONDS must be a positive integer.".to_owned()
+        })?;
+        if ttl == 0 {
+            return Err("POLAR_WEBHOOK_DEDUP_TTL_SECONDS must be greater than zero.".to_owned());
+        }
+        if ttl < tolerance {
+            return Err(format!(
+                "POLAR_WEBHOOK_DEDUP_TTL_SECONDS ({ttl}) must be at least POLAR_WEBHOOK_TOLERANCE_SECONDS ({tolerance})."
+            ));
+        }
+        Ok(ttl)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.environment()?;
+        self.normalized_webhook_path()?;
+        self.tolerance_seconds()?;
+        self.validated_dedup_ttl_seconds()?;
+        Ok(())
+    }
+
     pub fn dedup_ttl_seconds(&self) -> u64 {
         // Deduplication entries must outlive the entire bidirectional replay window
         // ([-tolerance, +tolerance], i.e. 2 * tolerance + 1) so captured webhooks cannot be

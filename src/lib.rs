@@ -25,8 +25,8 @@ pub use crate::types::{
     PolarCustomerState, PolarGrantedBenefit, PolarMeterEvent, PolarSubscription,
 };
 pub use crate::webhook::{
-    WebhookError, candidate_webhook_keys, decode_webhook_secret, sign_standard_webhook,
-    try_sign_standard_webhook, verify_standard_webhook,
+    MAX_WEBHOOK_ID_LEN, WebhookError, candidate_webhook_keys, decode_webhook_secret,
+    sign_standard_webhook, try_sign_standard_webhook, verify_standard_webhook,
 };
 
 pub struct PolarServiceProvider;
@@ -39,7 +39,7 @@ impl ServiceProvider for PolarServiceProvider {
     fn register(&self, app: &mut Registrar) {
         let polar_cfg = app.config().section::<PolarConfig>().clone();
         if polar_cfg.enabled
-            && let Err(err) = polar_cfg.environment()
+            && let Err(err) = polar_cfg.validate()
         {
             tracing::error!(error = %err, "Invalid Polar configuration detected at boot");
         }

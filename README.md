@@ -201,7 +201,7 @@ Polar billing client, Standard Webhooks HMAC\-SHA256 verification, cache\-backed
 
 # laravel-rust-polar
 
-Polar billing client, Standard Webhooks HMAC-SHA256 verification, cache-backed delivery deduplication, and typed Laravel events for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Polar billing client, Standard Webhooks HMAC-SHA256 verification, cache-backed delivery deduplication, and typed Laravel events for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 

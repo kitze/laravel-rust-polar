@@ -7,6 +7,7 @@ use laravel::cache;
 use laravel::config::Section;
 use laravel::errors::Status;
 use laravel::prelude::*;
+use laravel::time::ToSpan;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -141,12 +142,7 @@ pub fn decode_webhook_secret(secret: &str) -> Result<Vec<u8>, WebhookError> {
     Ok(key)
 }
 
-fn sign_raw_timestamp(
-    key: &[u8],
-    webhook_id: &str,
-    timestamp_raw: &str,
-    body: &[u8],
-) -> String {
+fn sign_raw_timestamp(key: &[u8], webhook_id: &str, timestamp_raw: &str, body: &[u8]) -> String {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any non-empty key");
     mac.update(webhook_id.as_bytes());
     mac.update(b".");
@@ -213,9 +209,7 @@ pub fn verify_standard_webhook(
     }
 
     let ts_raw = timestamp_str.trim();
-    let timestamp: i64 = ts_raw
-        .parse()
-        .map_err(|_| WebhookError::InvalidTimestamp)?;
+    let timestamp: i64 = ts_raw.parse().map_err(|_| WebhookError::InvalidTimestamp)?;
 
     // Overflow-safe absolute difference (handles i64::MIN / i64::MAX cleanly).
     if now_unix.abs_diff(timestamp) > tolerance_seconds {
@@ -258,12 +252,10 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
         return Err(WebhookError::Disabled.into());
     }
 
-    let env = config
-        .environment()
-        .map_err(|err| {
-            tracing::error!(error = %err, "Invalid POLAR_ENV configuration");
-            WebhookError::Unconfigured
-        })?;
+    let env = config.environment().map_err(|err| {
+        tracing::error!(error = %err, "Invalid POLAR_ENV configuration");
+        WebhookError::Unconfigured
+    })?;
     let tolerance = config.tolerance_seconds().map_err(|err| {
         tracing::error!(error = %err, "Invalid POLAR_WEBHOOK_TOLERANCE_SECONDS");
         WebhookError::Unconfigured
@@ -326,13 +318,9 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
         return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
     }
 
-    let claimed = cache::add(
-        &inflight_key,
-        true,
-        Duration::from_secs(INFLIGHT_LEASE_SECS),
-    )
-    .await?;
-    if !claimed {
+    let inflight_lock = cache::lock(&inflight_key, (INFLIGHT_LEASE_SECS as i64).seconds())?;
+
+    if !inflight_lock.acquire().await? {
         if cache::get::<bool>(&done_key).await?.unwrap_or(false) {
             tracing::info!(
                 webhook_id = %webhook_id,
@@ -349,54 +337,88 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
         return Err(WebhookError::DeliveryInProgress.into());
     }
 
-    // Re-check completion marker after acquiring the in-flight lease to close the narrow race
-    // where a prior delivery finished right before our claim.
-    if cache::get::<bool>(&done_key).await?.unwrap_or(false) {
-        let _ = cache::forget(&inflight_key).await;
-        tracing::info!(
-            webhook_id = %webhook_id,
-            event_type = %envelope.event_type,
-            "Skipping duplicate Polar webhook delivery"
-        );
-        return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
-    }
-
-    let dispatch_result: laravel::Result<()> = async {
-        PolarWebhookReceived {
-            webhook_id: webhook_id.clone(),
-            webhook_timestamp,
-            event_type: envelope.event_type.clone(),
-            data: envelope.data,
+    // Keep every fallible post-acquire operation inside this block so all Result
+    // paths attempt an owner-checked release before returning to the caller.
+    let outcome: laravel::Result<Response> = async {
+        // Re-check completion marker after acquiring the in-flight lease to close the narrow race
+        // where a prior delivery finished right before our claim.
+        if cache::get::<bool>(&done_key).await?.unwrap_or(false) {
+            tracing::info!(
+                webhook_id = %webhook_id,
+                event_type = %envelope.event_type,
+                "Skipping duplicate Polar webhook delivery"
+            );
+            return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
         }
-        .dispatch()
+
+        let dispatch_result: laravel::Result<()> = async {
+            PolarWebhookReceived {
+                webhook_id: webhook_id.clone(),
+                webhook_timestamp,
+                event_type: envelope.event_type.clone(),
+                data: envelope.data,
+            }
+            .dispatch()
+            .await?;
+
+            dispatch_parsed(typed).await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = dispatch_result {
+            tracing::error!(
+                webhook_id = %webhook_id,
+                event_type = %envelope.event_type,
+                error = %err,
+                "Polar webhook listener failed"
+            );
+            return Err(err);
+        }
+
+        // Dispatch may have outlived our lease. Do not mark the delivery complete
+        // if another worker has acquired ownership or our lease has expired.
+        if !inflight_lock.is_owned().await? {
+            tracing::warn!(
+                webhook_id = %webhook_id,
+                event_type = %envelope.event_type,
+                "Polar webhook in-flight lease lost before completion"
+            );
+            return Err(WebhookError::DeliveryInProgress.into());
+        }
+
+        cache::put(
+            &done_key,
+            true,
+            Duration::from_secs(config.dedup_ttl_seconds()),
+        )
         .await?;
 
-        dispatch_parsed(typed).await?;
-        Ok(())
+        Ok(Json(json!({ "received": true })).into_response())
     }
     .await;
 
-    if let Err(err) = dispatch_result {
-        // Release in-flight lease so Polar's retry can reprocess after a transient listener error.
-        let _ = cache::forget(&inflight_key).await;
-        tracing::error!(
-            webhook_id = %webhook_id,
-            event_type = %envelope.event_type,
-            error = %err,
-            "Polar webhook listener failed; released in-flight lease for retry"
-        );
-        return Err(err);
+    // Release only our owner token. Never remove a successor's lease, and
+    // never replace the original processing result with a cleanup error.
+    match inflight_lock.release().await {
+        Ok(released) => {
+            if !released && outcome.is_err() {
+                tracing::warn!(
+                    webhook_id = %webhook_id,
+                    "Polar webhook in-flight lease was already lost or expired before release"
+                );
+            }
+        }
+        Err(release_err) => {
+            tracing::error!(
+                webhook_id = %webhook_id,
+                error = %release_err,
+                "Failed to release Polar webhook in-flight lease"
+            );
+        }
     }
 
-    cache::put(
-        &done_key,
-        true,
-        Duration::from_secs(config.dedup_ttl_seconds()),
-    )
-    .await?;
-    let _ = cache::forget(&inflight_key).await;
-
-    Ok(Json(json!({ "received": true })).into_response())
+    outcome
 }
 
 fn parse_typed_event(
@@ -416,9 +438,7 @@ fn parse_typed_event(
             let amount = req_i64_any(&data, &["total_amount", "amount"])?;
             let currency = req_str(&data, "currency")?;
             let customer_id = opt_str(&data, "customer_id");
-            let external_customer_id = data
-                .get("customer")
-                .and_then(|c| opt_str(c, "external_id"));
+            let external_customer_id = data.get("customer").and_then(|c| opt_str(c, "external_id"));
             let product_id = opt_str(&data, "product_id");
             let checkout_id = opt_str(&data, "checkout_id");
             let metadata = data.get("metadata").cloned().unwrap_or_else(|| json!({}));
@@ -458,14 +478,15 @@ fn parse_typed_event(
             }))
         }
         "customer.state_changed" => {
-            let state: PolarCustomerState = serde_json::from_value(data.clone()).map_err(|err| {
-                tracing::error!(
-                    webhook_id = %webhook_id,
-                    error = %err,
-                    "Failed to deserialize PolarCustomerState from verified webhook"
-                );
-                WebhookError::InvalidEventData
-            })?;
+            let state: PolarCustomerState =
+                serde_json::from_value(data.clone()).map_err(|err| {
+                    tracing::error!(
+                        webhook_id = %webhook_id,
+                        error = %err,
+                        "Failed to deserialize PolarCustomerState from verified webhook"
+                    );
+                    WebhookError::InvalidEventData
+                })?;
             Ok(ParsedTypedEvent::CustomerStateChanged(
                 PolarCustomerStateChanged {
                     webhook_id: webhook_id.to_owned(),
@@ -477,9 +498,7 @@ fn parse_typed_event(
         }
         "subscription.canceled" => {
             let subscription_id = req_str(&data, "id")?;
-            let external_customer_id = data
-                .get("customer")
-                .and_then(|c| opt_str(c, "external_id"));
+            let external_customer_id = data.get("customer").and_then(|c| opt_str(c, "external_id"));
             Ok(ParsedTypedEvent::SubscriptionCanceled(
                 PolarSubscriptionCanceled {
                     webhook_id: webhook_id.to_owned(),
@@ -492,9 +511,7 @@ fn parse_typed_event(
         }
         "subscription.revoked" => {
             let subscription_id = req_str(&data, "id")?;
-            let external_customer_id = data
-                .get("customer")
-                .and_then(|c| opt_str(c, "external_id"));
+            let external_customer_id = data.get("customer").and_then(|c| opt_str(c, "external_id"));
             Ok(ParsedTypedEvent::SubscriptionRevoked(
                 PolarSubscriptionRevoked {
                     webhook_id: webhook_id.to_owned(),
@@ -540,9 +557,90 @@ fn req_str(value: &Value, key: &str) -> Result<String, WebhookError> {
 
 fn req_i64_any(value: &Value, keys: &[&str]) -> Result<i64, WebhookError> {
     for key in keys {
-        if let Some(num) = value.get(*key).and_then(Value::as_i64) {
-            return Ok(num);
+        if let Some(field) = value.get(*key) {
+            return field.as_i64().ok_or(WebhookError::InvalidEventData);
         }
     }
     Err(WebhookError::InvalidEventData)
+}
+
+#[cfg(test)]
+mod monetary_field_tests {
+    use super::{WebhookError, req_i64_any};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn malformed_preferred_amount_does_not_fall_back() {
+        for preferred_key in ["refunded_amount", "total_amount"] {
+            for malformed in [json!("250"), Value::Null, json!(250.5), json!(u64::MAX)] {
+                let mut data = json!({
+                    "amount": 1000
+                });
+
+                data[preferred_key] = malformed;
+
+                assert!(
+                    matches!(
+                        req_i64_any(&data, &[preferred_key, "amount"]),
+                        Err(WebhookError::InvalidEventData)
+                    ),
+                    "malformed {preferred_key} must not fall back: {data}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_preferred_amount_uses_valid_fallback() {
+        let data = json!({
+            "amount": 1000
+        });
+
+        for preferred_key in ["refunded_amount", "total_amount"] {
+            assert!(matches!(
+                req_i64_any(&data, &[preferred_key, "amount"]),
+                Ok(1000)
+            ));
+        }
+    }
+
+    #[test]
+    fn valid_preferred_amount_takes_precedence() {
+        for preferred_key in ["refunded_amount", "total_amount"] {
+            let mut data = json!({
+                "amount": 1000
+            });
+
+            data[preferred_key] = json!(250);
+
+            assert!(matches!(
+                req_i64_any(&data, &[preferred_key, "amount"]),
+                Ok(250)
+            ));
+        }
+    }
+
+    #[test]
+    fn zero_preferred_amount_is_authoritative() {
+        for preferred_key in ["refunded_amount", "total_amount"] {
+            let mut data = json!({
+                "amount": 1000
+            });
+
+            data[preferred_key] = json!(0);
+
+            assert!(matches!(
+                req_i64_any(&data, &[preferred_key, "amount"]),
+                Ok(0)
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_all_amount_fields_is_invalid() {
+        assert!(matches!(
+            req_i64_any(&json!({}), &["refunded_amount", "amount"]),
+            Err(WebhookError::InvalidEventData)
+        ));
+    }
 }

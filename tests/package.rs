@@ -827,26 +827,26 @@ async fn missing_and_valid_preferred_webhook_amounts_honor_precedence(
     let events = event::fake();
     let ts = laravel::now().timestamp().as_second();
 
-    // Missing preferred field still falls back to `amount`.
-    let refunded_fallback = json!({
+    // Missing `refunded_amount` MUST NOT fall back to original order `amount`.
+    let refunded_missing = json!({
         "type": "order.refunded",
-        "data": { "id": "ord_refund_fallback", "amount": 1000, "currency": "usd" }
+        "data": { "id": "ord_refund_missing", "amount": 1000, "currency": "usd" }
     })
     .to_string();
     let sig = sign_standard_webhook(
         "polar_whs_test_secret_1234",
-        "wh_refund_fallback",
+        "wh_refund_missing",
         ts,
-        refunded_fallback.as_bytes(),
+        refunded_missing.as_bytes(),
     );
     app.post("/webhooks/polar")
-        .header("webhook-id", "wh_refund_fallback")
+        .header("webhook-id", "wh_refund_missing")
         .header("webhook-timestamp", ts.to_string())
         .header("webhook-signature", &sig)
         .header("content-type", "application/json")
-        .body(refunded_fallback)
+        .body(refunded_missing)
         .await
-        .assert_ok();
+        .assert_status(422);
 
     let paid_fallback = json!({
         "type": "order.paid",
@@ -909,10 +909,7 @@ async fn missing_and_valid_preferred_webhook_amounts_honor_precedence(
         .await
         .assert_ok();
 
-    events.assert_dispatched_times::<PolarOrderRefunded>(2);
-    events.assert_dispatched_where::<PolarOrderRefunded>(|ev| {
-        ev.order_id == "ord_refund_fallback" && ev.total_refunded_amount == 1000
-    });
+    events.assert_dispatched_times::<PolarOrderRefunded>(1);
     events.assert_dispatched_where::<PolarOrderRefunded>(|ev| {
         ev.order_id == "ord_refund_pref" && ev.total_refunded_amount == 250
     });
@@ -1079,5 +1076,412 @@ async fn webhook_listener_failure_releases_owned_lease_for_immediate_retry(
         .await;
     dup.assert_ok();
     assert_eq!(dup.json()["duplicate"], json!(true));
+    Ok(())
+}
+
+static PARTIAL_GENERIC_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static PARTIAL_TYPED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static FAIL_NEXT_TYPED_LISTENER: AtomicBool = AtomicBool::new(false);
+
+async fn counting_generic_listener(_: Event<PolarWebhookReceived>) -> laravel::Result<()> {
+    PARTIAL_GENERIC_COUNT.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+async fn fail_once_typed_listener(_: Event<PolarOrderPaid>) -> laravel::Result<()> {
+    if FAIL_NEXT_TYPED_LISTENER.swap(false, Ordering::SeqCst) {
+        return Err(laravel::Error::msg("transient typed listener error"));
+    }
+    PARTIAL_TYPED_COUNT.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+fn create_with_partial_failure_listeners() -> Application {
+    configure(true, "sandbox")
+        .with_events(|events, _config| {
+            events.listen(counting_generic_listener);
+            events.listen(fail_once_typed_listener);
+        })
+        .create()
+}
+
+#[laravel::test(app = create_with_partial_failure_listeners)]
+async fn partial_listener_failure_does_not_reexecute_generic_listener_on_retry(
+    app: Application,
+) -> laravel::Result<()> {
+    PARTIAL_GENERIC_COUNT.store(0, Ordering::SeqCst);
+    PARTIAL_TYPED_COUNT.store(0, Ordering::SeqCst);
+    FAIL_NEXT_TYPED_LISTENER.store(true, Ordering::SeqCst);
+
+    let ts = laravel::now().timestamp().as_second();
+    let webhook_id = "wh_partial_stage_dedup";
+    let body = json!({
+        "type": "order.paid",
+        "data": { "id": "ord_partial", "total_amount": 4200, "currency": "usd" }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        webhook_id,
+        ts,
+        body.as_bytes(),
+    );
+
+    // First attempt: generic succeeds (count=1), typed fails (5xx).
+    let first = app
+        .post("/webhooks/polar")
+        .header("webhook-id", webhook_id)
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .await;
+    assert!(first.status().is_server_error());
+    assert_eq!(PARTIAL_GENERIC_COUNT.load(Ordering::SeqCst), 1);
+    assert_eq!(PARTIAL_TYPED_COUNT.load(Ordering::SeqCst), 0);
+
+    // Redelivery: generic is skipped (stays 1), typed succeeds (becomes 1).
+    app.post("/webhooks/polar")
+        .header("webhook-id", webhook_id)
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body)
+        .await
+        .assert_ok();
+    assert_eq!(PARTIAL_GENERIC_COUNT.load(Ordering::SeqCst), 1);
+    assert_eq!(PARTIAL_TYPED_COUNT.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn customer_state_changed_preserves_event_occurrence_timestamp(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+    let now = laravel::now().timestamp().as_second();
+
+    // Deliver newer occurrence first with earlier delivery header, then older occurrence with newer delivery header.
+    let newer_body = json!({
+        "type": "customer.state_changed",
+        "timestamp": "2026-10-15T12:00:05.500Z",
+        "data": { "id": "cust_ts", "external_id": "u_ts" }
+    })
+    .to_string();
+    let sig1 = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_ts_newer",
+        now - 10,
+        newer_body.as_bytes(),
+    );
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_ts_newer")
+        .header("webhook-timestamp", (now - 10).to_string())
+        .header("webhook-signature", &sig1)
+        .header("content-type", "application/json")
+        .body(newer_body)
+        .await
+        .assert_ok();
+
+    let older_body = json!({
+        "type": "customer.state_changed",
+        "timestamp": "2026-10-15T12:00:01.100Z",
+        "data": { "id": "cust_ts", "external_id": "u_ts" }
+    })
+    .to_string();
+    let sig2 = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_ts_older",
+        now,
+        older_body.as_bytes(),
+    );
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_ts_older")
+        .header("webhook-timestamp", now.to_string())
+        .header("webhook-signature", &sig2)
+        .header("content-type", "application/json")
+        .body(older_body)
+        .await
+        .assert_ok();
+
+    let newer_expected: laravel::time::Timestamp = "2026-10-15T12:00:05.500Z".parse().unwrap();
+    let older_expected: laravel::time::Timestamp = "2026-10-15T12:00:01.100Z".parse().unwrap();
+    assert!(newer_expected > older_expected);
+    events.assert_dispatched_where::<PolarCustomerStateChanged>(|ev| {
+        ev.webhook_id == "wh_ts_newer"
+            && ev.webhook_timestamp == now - 10
+            && ev.event_timestamp == Some(newer_expected)
+    });
+    events.assert_dispatched_where::<PolarCustomerStateChanged>(|ev| {
+        ev.webhook_id == "wh_ts_older"
+            && ev.webhook_timestamp == now
+            && ev.event_timestamp == Some(older_expected)
+    });
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn external_id_validation_and_meter_ingest_accounting(
+    app: Application,
+) -> laravel::Result<()> {
+    let polar = app.resolve::<PolarClient>().await;
+    let fake = client::fake();
+
+    // Blank and padded external customer IDs are rejected consistently across all 4 operations without HTTP calls.
+    for bad in ["", "   ", " usr_1", "usr_1 "] {
+        assert!(
+            polar
+                .create_checkout(&CreateCheckoutRequest {
+                    products: vec!["prod_1".into()],
+                    external_customer_id: Some(bad.into()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        assert!(polar.customer_state_by_external_id(bad).await.is_err());
+        assert!(polar.create_customer_portal_session(bad).await.is_err());
+        assert!(
+            polar
+                .ingest_events(&[
+                    PolarMeterEvent {
+                        name: "m".into(),
+                        external_customer_id: "good_id".into(),
+                        external_id: None,
+                        timestamp: None,
+                        metadata: BTreeMap::new(),
+                    },
+                    PolarMeterEvent {
+                        name: "m".into(),
+                        external_customer_id: bad.into(),
+                        external_id: None,
+                        timestamp: None,
+                        metadata: BTreeMap::new(),
+                    },
+                ])
+                .await
+                .is_err()
+        );
+    }
+    fake.assert_sent_count(0);
+
+    // Partial HTTP 200 insertion (90 inserted out of 100 with 0 duplicates) returns PartialIngest(90/100).
+    let _http1 = client::fake().with(
+        "https://sandbox-api.polar.sh/v1/events/ingest",
+        client::response()
+            .status(200)
+            .json(json!({ "inserted": 90, "duplicates": 0 })),
+    );
+    let batch_100: Vec<PolarMeterEvent> = (0..100)
+        .map(|i| PolarMeterEvent {
+            name: "ai.gen".into(),
+            external_customer_id: "usr_1".into(),
+            external_id: Some(format!("e_{i}")),
+            timestamp: None,
+            metadata: BTreeMap::new(),
+        })
+        .collect();
+    let err = polar.ingest_events(&batch_100).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<PolarError>(),
+        Some(PolarError::PartialIngest {
+            ingested: 90,
+            total: 100,
+            status: Some(200),
+            retry_after_secs: None,
+        })
+    ));
+
+    // Inconsistent count (inserted + duplicates > submitted) returns InconsistentIngestResponse.
+    let _http2 = client::fake().with(
+        "https://sandbox-api.polar.sh/v1/events/ingest",
+        client::response()
+            .status(200)
+            .json(json!({ "inserted": 95, "duplicates": 10 })),
+    );
+    let err = polar.ingest_events(&batch_100).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<PolarError>(),
+        Some(PolarError::InconsistentIngestResponse {
+            inserted: 95,
+            duplicates: 10,
+            submitted: 100,
+        })
+    ));
+
+    // Chunk 1 with 90 inserted + 10 duplicates succeeds, then chunk 2 fails -> PartialIngest reports confirmed 90.
+    let _http3 = client::fake().with(
+        "https://sandbox-api.polar.sh/v1/events/ingest",
+        client::sequence()
+            .push(
+                client::response()
+                    .status(200)
+                    .json(json!({ "inserted": 90, "duplicates": 10 })),
+            )
+            .push(
+                client::response()
+                    .status(429)
+                    .header("retry-after", "30")
+                    .body("rate limited"),
+            ),
+    );
+    let batch_105: Vec<PolarMeterEvent> = (0..105)
+        .map(|i| PolarMeterEvent {
+            name: "ai.gen".into(),
+            external_customer_id: "usr_1".into(),
+            external_id: Some(format!("e2_{i}")),
+            timestamp: None,
+            metadata: BTreeMap::new(),
+        })
+        .collect();
+    let err = polar.ingest_events(&batch_105).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<PolarError>(),
+        Some(PolarError::PartialIngest {
+            ingested: 90,
+            total: 105,
+            status: Some(429),
+            retry_after_secs: Some(30),
+        })
+    ));
+
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "Invalid Polar webhook path configuration")]
+fn enabled_polar_panics_on_missing_leading_slash_webhook_path() {
+    let _ = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POLAR_ENABLED", "true"),
+            ("POLAR_ENV", "sandbox"),
+            ("POLAR_WEBHOOK_PATH", "webhooks/polar"),
+        ])
+        .with_providers(|providers| {
+            providers.add(PolarServiceProvider);
+        })
+        .create();
+}
+
+#[test]
+#[should_panic(expected = "Invalid Polar webhook path configuration")]
+fn enabled_polar_panics_on_root_only_webhook_path() {
+    let _ = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POLAR_ENABLED", "true"),
+            ("POLAR_ENV", "sandbox"),
+            ("POLAR_WEBHOOK_PATH", "/"),
+        ])
+        .with_providers(|providers| {
+            providers.add(PolarServiceProvider);
+        })
+        .create();
+}
+
+#[test]
+#[should_panic(expected = "Invalid Polar webhook path configuration")]
+fn enabled_polar_panics_on_repeated_slashes_webhook_path() {
+    let _ = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POLAR_ENABLED", "true"),
+            ("POLAR_ENV", "sandbox"),
+            ("POLAR_WEBHOOK_PATH", "//webhooks/polar"),
+        ])
+        .with_providers(|providers| {
+            providers.add(PolarServiceProvider);
+        })
+        .create();
+}
+
+fn create_with_custom_webhook_path() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POLAR_ENABLED", "true"),
+            ("POLAR_ENV", "sandbox"),
+            ("POLAR_WEBHOOK_SECRET_SANDBOX", "polar_whs_test_secret_1234"),
+            ("POLAR_WEBHOOK_PATH", "/hooks/polar/"),
+        ])
+        .with_providers(|providers| {
+            providers.add(PolarServiceProvider);
+        })
+        .create()
+}
+
+#[laravel::test(app = create_with_custom_webhook_path)]
+async fn custom_webhook_path_with_trailing_slash_routes_correctly(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+    let ts = laravel::now().timestamp().as_second();
+    let body = json!({
+        "type": "checkout.created",
+        "data": { "id": "chk_custom" }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_custom_path",
+        ts,
+        body.as_bytes(),
+    );
+
+    app.post("/hooks/polar")
+        .header("webhook-id", "wh_custom_path")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body)
+        .await
+        .assert_ok();
+    events.assert_dispatched_times::<PolarCheckoutCreated>(1);
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn ingest_events_transport_failure_reports_indeterminate_ingest(
+    app: Application,
+) -> laravel::Result<()> {
+    // Bind an ephemeral TCP port and drop the listener immediately so connecting fails cleanly.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+
+    let mut cfg = app.resolve::<PolarClient>().await.config().clone();
+    cfg.api_base_url_override = Some(format!("http://{addr}/v1"));
+    let polar = PolarClient::new(cfg);
+
+    let batch: Vec<PolarMeterEvent> = (0..3)
+        .map(|i| PolarMeterEvent {
+            name: "ai.gen".into(),
+            external_customer_id: "usr_1".into(),
+            external_id: Some(format!("evt_tx_{i}")),
+            timestamp: None,
+            metadata: BTreeMap::new(),
+        })
+        .collect();
+
+    let err = polar
+        .ingest_events(&batch)
+        .await
+        .expect_err("transport error must return IndeterminateIngest");
+    assert!(matches!(
+        err.downcast_ref::<PolarError>(),
+        Some(PolarError::IndeterminateIngest {
+            acknowledged: 0,
+            inserted: 0,
+            uncertain_count: 3,
+            total: 3,
+        })
+    ));
     Ok(())
 }

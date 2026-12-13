@@ -69,6 +69,8 @@ pub enum WebhookError {
 struct WebhookEnvelope {
     #[serde(rename = "type")]
     event_type: String,
+    #[serde(default)]
+    timestamp: Option<String>,
     data: Value,
 }
 
@@ -294,10 +296,19 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
     let envelope: WebhookEnvelope =
         serde_json::from_slice(body.as_ref()).map_err(|_| WebhookError::InvalidPayload)?;
 
+    let event_timestamp = match envelope.timestamp.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => Some(
+            raw.parse::<laravel::time::Timestamp>()
+                .map_err(|_| WebhookError::InvalidEventData)?,
+        ),
+    };
+
     // Validate known billing events BEFORE claiming dedup key or dispatching any listener.
     let typed = parse_typed_event(
         &webhook_id,
         webhook_timestamp,
+        event_timestamp,
         &envelope.event_type,
         envelope.data.clone(),
     )?;
@@ -307,6 +318,7 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
     // rather than a false 200 duplicate acknowledgement before listeners finish.
     const INFLIGHT_LEASE_SECS: u64 = 60;
     let done_key = format!("polar:webhook:{}:{webhook_id}", env.as_str());
+    let generic_done_key = format!("polar:webhook:generic:{}:{webhook_id}", env.as_str());
     let inflight_key = format!("polar:webhook:inflight:{}:{webhook_id}", env.as_str());
 
     if cache::get::<bool>(&done_key).await?.unwrap_or(false) {
@@ -351,27 +363,47 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
             return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
         }
 
-        let dispatch_result: laravel::Result<()> = async {
-            PolarWebhookReceived {
+        let dedup_ttl = Duration::from_secs(config.dedup_ttl_seconds());
+
+        // Track generic-event completion separately so a later typed-listener failure
+        // does not re-execute already-succeeded generic listeners on webhook redelivery.
+        if !cache::get::<bool>(&generic_done_key).await?.unwrap_or(false) {
+            if let Err(err) = (PolarWebhookReceived {
                 webhook_id: webhook_id.clone(),
                 webhook_timestamp,
                 event_type: envelope.event_type.clone(),
                 data: envelope.data,
-            }
+            })
             .dispatch()
-            .await?;
+            .await
+            {
+                tracing::error!(
+                    webhook_id = %webhook_id,
+                    event_type = %envelope.event_type,
+                    error = %err,
+                    "Polar generic webhook listener failed"
+                );
+                return Err(err);
+            }
 
-            dispatch_parsed(typed).await?;
-            Ok(())
+            if !inflight_lock.is_owned().await? {
+                tracing::warn!(
+                    webhook_id = %webhook_id,
+                    event_type = %envelope.event_type,
+                    "Polar webhook in-flight lease lost after generic dispatch"
+                );
+                return Err(WebhookError::DeliveryInProgress.into());
+            }
+
+            cache::put(&generic_done_key, true, dedup_ttl).await?;
         }
-        .await;
 
-        if let Err(err) = dispatch_result {
+        if let Err(err) = dispatch_parsed(typed).await {
             tracing::error!(
                 webhook_id = %webhook_id,
                 event_type = %envelope.event_type,
                 error = %err,
-                "Polar webhook listener failed"
+                "Polar typed webhook listener failed"
             );
             return Err(err);
         }
@@ -387,12 +419,7 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
             return Err(WebhookError::DeliveryInProgress.into());
         }
 
-        cache::put(
-            &done_key,
-            true,
-            Duration::from_secs(config.dedup_ttl_seconds()),
-        )
-        .await?;
+        cache::put(&done_key, true, dedup_ttl).await?;
 
         Ok(Json(json!({ "received": true })).into_response())
     }
@@ -424,6 +451,7 @@ pub async fn handle(config: Section<PolarConfig>, request: Request) -> laravel::
 fn parse_typed_event(
     webhook_id: &str,
     webhook_timestamp: i64,
+    event_timestamp: Option<laravel::time::Timestamp>,
     event_type: &str,
     data: Value,
 ) -> Result<ParsedTypedEvent, WebhookError> {
@@ -459,7 +487,11 @@ fn parse_typed_event(
         }
         "order.refunded" => {
             let order_id = req_str(&data, "id")?;
-            let total_refunded_amount = req_i64_any(&data, &["refunded_amount", "amount"])?;
+            // Require explicit `refunded_amount`; never substitute original order `amount`.
+            let total_refunded_amount = data
+                .get("refunded_amount")
+                .and_then(Value::as_i64)
+                .ok_or(WebhookError::InvalidEventData)?;
             let currency = req_str(&data, "currency")?;
             let customer_id = opt_str(&data, "customer_id");
             let product_id = opt_str(&data, "product_id");
@@ -491,6 +523,7 @@ fn parse_typed_event(
                 PolarCustomerStateChanged {
                     webhook_id: webhook_id.to_owned(),
                     webhook_timestamp,
+                    event_timestamp,
                     state,
                     raw: data,
                 },

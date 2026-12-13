@@ -74,11 +74,14 @@ pub struct PolarOrderRefunded {
 }
 
 /// Dispatched for `customer.state_changed`. For out-of-order safety, compare
-/// `webhook_timestamp` or refetch authoritative state via `PolarClient::customer_state_by_external_id`.
+/// `event_timestamp` (the provider's event occurrence time, when present) rather than
+/// `webhook_timestamp` (the delivery header time), or refetch authoritative state via
+/// `PolarClient::customer_state_by_external_id`.
 #[derive(Debug, Clone, Event)]
 pub struct PolarCustomerStateChanged {
     pub webhook_id: String,
     pub webhook_timestamp: i64,
+    pub event_timestamp: Option<laravel::time::Timestamp>,
     pub state: PolarCustomerState,
     pub raw: Value,
 }

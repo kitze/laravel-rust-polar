@@ -38,22 +38,27 @@ impl ServiceProvider for PolarServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         let polar_cfg = app.config().section::<PolarConfig>().clone();
-        if polar_cfg.enabled
-            && let Err(err) = polar_cfg.validate()
-        {
-            tracing::error!(error = %err, "Invalid Polar configuration detected at boot");
-        }
+        let webhook_path = if polar_cfg.enabled {
+            let path = polar_cfg
+                .normalized_webhook_path()
+                .unwrap_or_else(|err| panic!("Invalid Polar webhook path configuration: {err}"));
+            if let Err(err) = polar_cfg.validate() {
+                tracing::error!(error = %err, "Invalid Polar configuration detected at boot");
+            }
+            Some(path)
+        } else {
+            polar_cfg.normalized_webhook_path().ok()
+        };
 
         app.singleton(async |app| {
             let config = app.config().section::<PolarConfig>().clone();
             Ok(PolarClient::new(config))
         });
 
-        let webhook_path = polar_cfg
-            .normalized_webhook_path()
-            .unwrap_or_else(|_| "/webhooks/polar".into());
-        app.routing().routes(move |route| {
-            route.post(&webhook_path, webhook::handle);
-        });
+        if let Some(webhook_path) = webhook_path {
+            app.routing().routes(move |route| {
+                route.post(&webhook_path, webhook::handle);
+            });
+        }
     }
 }

@@ -1,20 +1,21 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::cache;
-use laravel::event;
+use laravel::event::{self, Event};
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::client;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use laravel_rust_polar::{
     CheckoutSession, CreateCheckoutRequest, CustomerPortalSession, DEFAULT_API_VERSION,
     MAX_WEBHOOK_ID_LEN, PolarCheckoutCreated, PolarClient, PolarConfig, PolarCustomerStateChanged,
-    PolarEnvironment, PolarError, PolarMeterEvent, PolarOrderPaid, PolarServiceProvider,
-    PolarWebhookReceived, WebhookError, decode_webhook_secret, sign_standard_webhook,
-    try_sign_standard_webhook, verify_standard_webhook,
+    PolarEnvironment, PolarError, PolarMeterEvent, PolarOrderPaid, PolarOrderRefunded,
+    PolarServiceProvider, PolarWebhookReceived, WebhookError, decode_webhook_secret,
+    sign_standard_webhook, try_sign_standard_webhook, verify_standard_webhook,
 };
 use serde_json::json;
 use sha2::Sha256;
@@ -395,7 +396,12 @@ async fn webhook_endpoint_fails_closed_when_dedup_ttl_is_less_than_tolerance(
 ) -> laravel::Result<()> {
     let ts = laravel::now().timestamp().as_second();
     let body = r#"{"type":"checkout.created","data":{"id":"chk_1"}}"#;
-    let sig = sign_standard_webhook("polar_whs_test_secret_1234", "wh_ttl_bad", ts, body.as_bytes());
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_ttl_bad",
+        ts,
+        body.as_bytes(),
+    );
     app.post("/webhooks/polar")
         .header("webhook-id", "wh_ttl_bad")
         .header("webhook-timestamp", ts.to_string())
@@ -563,7 +569,8 @@ async fn inflight_webhook_returns_retryable_503_and_partial_ingest_reports_progr
 
     // Simulate another worker currently holding the in-flight lease (not yet completed).
     let inflight_key = "polar:webhook:inflight:sandbox:wh_inflight_1";
-    cache::add(inflight_key, true, Duration::from_secs(60)).await?;
+    let inflight_lock = cache::lock(inflight_key, 60.seconds())?;
+    assert!(inflight_lock.acquire().await?);
 
     // Retry while in-flight MUST return retryable 503 (NOT false 200 duplicate).
     app.post("/webhooks/polar")
@@ -577,7 +584,7 @@ async fn inflight_webhook_returns_retryable_503_and_partial_ingest_reports_progr
     events.assert_dispatched_times::<PolarOrderPaid>(0);
 
     // Once the in-flight lease clears/expires (without completion marker), retry succeeds!
-    cache::forget(inflight_key).await?;
+    assert!(inflight_lock.release().await?);
     app.post("/webhooks/polar")
         .header("webhook-id", "wh_inflight_1")
         .header("webhook-timestamp", ts.to_string())
@@ -593,7 +600,11 @@ async fn inflight_webhook_returns_retryable_503_and_partial_ingest_reports_progr
     let _http = client::fake().with(
         "https://sandbox-api.polar.sh/v1/events/ingest",
         client::sequence()
-            .push(client::response().status(200).json(json!({ "inserted": 100 })))
+            .push(
+                client::response()
+                    .status(200)
+                    .json(json!({ "inserted": 100 })),
+            )
             .push(
                 client::response()
                     .status(429)
@@ -750,5 +761,323 @@ async fn client_honors_polar_api_version_env_override(app: Application) -> larav
     polar.create_customer_portal_session("usr_env_1").await?;
     fake.assert_sent(|req| req.has_header("Polar-Version", "2027-01"));
 
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn malformed_preferred_webhook_amounts_do_not_fall_back(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+    let ts = laravel::now().timestamp().as_second();
+
+    for (event_type, preferred_key) in [
+        ("order.refunded", "refunded_amount"),
+        ("order.paid", "total_amount"),
+    ] {
+        for (index, malformed) in [
+            json!("250"),
+            serde_json::Value::Null,
+            json!(250.5),
+            json!(u64::MAX),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let webhook_id = format!("wh_bad_{preferred_key}_{index}");
+            let mut data = json!({
+                "id": "ord_invalid_amount",
+                "amount": 1000,
+                "currency": "usd"
+            });
+            data[preferred_key] = malformed;
+            let body = json!({
+                "type": event_type,
+                "data": data
+            })
+            .to_string();
+            let sig = sign_standard_webhook(
+                "polar_whs_test_secret_1234",
+                &webhook_id,
+                ts,
+                body.as_bytes(),
+            );
+
+            app.post("/webhooks/polar")
+                .header("webhook-id", &webhook_id)
+                .header("webhook-timestamp", ts.to_string())
+                .header("webhook-signature", &sig)
+                .header("content-type", "application/json")
+                .body(body)
+                .await
+                .assert_status(422);
+        }
+    }
+
+    events.assert_dispatched_times::<PolarWebhookReceived>(0);
+    events.assert_dispatched_times::<PolarOrderPaid>(0);
+    events.assert_dispatched_times::<PolarOrderRefunded>(0);
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn missing_and_valid_preferred_webhook_amounts_honor_precedence(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+    let ts = laravel::now().timestamp().as_second();
+
+    // Missing preferred field still falls back to `amount`.
+    let refunded_fallback = json!({
+        "type": "order.refunded",
+        "data": { "id": "ord_refund_fallback", "amount": 1000, "currency": "usd" }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_refund_fallback",
+        ts,
+        refunded_fallback.as_bytes(),
+    );
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_refund_fallback")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(refunded_fallback)
+        .await
+        .assert_ok();
+
+    let paid_fallback = json!({
+        "type": "order.paid",
+        "data": { "id": "ord_paid_fallback", "amount": 1000, "currency": "usd" }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_paid_fallback",
+        ts,
+        paid_fallback.as_bytes(),
+    );
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_paid_fallback")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(paid_fallback)
+        .await
+        .assert_ok();
+
+    // Valid preferred field overrides `amount`.
+    let refunded_preferred = json!({
+        "type": "order.refunded",
+        "data": { "id": "ord_refund_pref", "refunded_amount": 250, "amount": 1000, "currency": "usd" }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_refund_pref",
+        ts,
+        refunded_preferred.as_bytes(),
+    );
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_refund_pref")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(refunded_preferred)
+        .await
+        .assert_ok();
+
+    let paid_preferred = json!({
+        "type": "order.paid",
+        "data": { "id": "ord_paid_pref", "total_amount": 1250, "amount": 1000, "currency": "usd" }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        "wh_paid_pref",
+        ts,
+        paid_preferred.as_bytes(),
+    );
+    app.post("/webhooks/polar")
+        .header("webhook-id", "wh_paid_pref")
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(paid_preferred)
+        .await
+        .assert_ok();
+
+    events.assert_dispatched_times::<PolarOrderRefunded>(2);
+    events.assert_dispatched_where::<PolarOrderRefunded>(|ev| {
+        ev.order_id == "ord_refund_fallback" && ev.total_refunded_amount == 1000
+    });
+    events.assert_dispatched_where::<PolarOrderRefunded>(|ev| {
+        ev.order_id == "ord_refund_pref" && ev.total_refunded_amount == 250
+    });
+    events.assert_dispatched_times::<PolarOrderPaid>(2);
+    events.assert_dispatched_where::<PolarOrderPaid>(|ev| {
+        ev.order_id == "ord_paid_fallback" && ev.amount == 1000
+    });
+    events.assert_dispatched_where::<PolarOrderPaid>(|ev| {
+        ev.order_id == "ord_paid_pref" && ev.amount == 1250
+    });
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn stale_webhook_lock_owner_cannot_release_successor_lease(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+    let ts = laravel::now().timestamp().as_second();
+    let webhook_id = "wh_stale_lock_owner";
+    let inflight_key = format!("polar:webhook:inflight:sandbox:{webhook_id}");
+    let done_key = format!("polar:webhook:sandbox:{webhook_id}");
+
+    let stale_lock = cache::lock(&inflight_key, 60.seconds())?;
+    assert!(stale_lock.acquire().await?);
+    assert!(stale_lock.is_owned().await?);
+
+    // Release the original token via restored lock handle so `stale_lock` is now stale.
+    let original_lease = cache::restore_lock(&inflight_key, stale_lock.owner())?;
+    assert!(original_lease.release().await?);
+    assert!(!stale_lock.is_owned().await?);
+
+    // Successor acquires the key with a distinct owner token.
+    let successor_lock = cache::lock(&inflight_key, 60.seconds())?;
+    assert!(successor_lock.acquire().await?);
+    assert!(successor_lock.is_owned().await?);
+    assert_ne!(stale_lock.owner(), successor_lock.owner());
+
+    // Stale owner release MUST return false and leave successor's lease intact.
+    assert!(!stale_lock.release().await?);
+    assert!(successor_lock.is_owned().await?);
+
+    let body = json!({
+        "type": "order.paid",
+        "data": { "id": "ord_stale_lock_owner", "total_amount": 1000, "currency": "usd" }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        webhook_id,
+        ts,
+        body.as_bytes(),
+    );
+
+    // Contending webhook observes successor's active lease -> 503.
+    app.post("/webhooks/polar")
+        .header("webhook-id", webhook_id)
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .await
+        .assert_status(503);
+    events.assert_dispatched_times::<PolarOrderPaid>(0);
+    assert!(!cache::get::<bool>(&done_key).await?.unwrap_or(false));
+    assert!(successor_lock.is_owned().await?);
+
+    // Releasing the successor allows an immediate retry to succeed.
+    assert!(successor_lock.release().await?);
+    app.post("/webhooks/polar")
+        .header("webhook-id", webhook_id)
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body)
+        .await
+        .assert_ok();
+    events.assert_dispatched_times::<PolarOrderPaid>(1);
+    assert!(cache::get::<bool>(&done_key).await?.unwrap_or(false));
+    Ok(())
+}
+
+static FAIL_NEXT_WEBHOOK_LISTENER: AtomicBool = AtomicBool::new(false);
+
+async fn fail_once_webhook_listener(_: Event<PolarWebhookReceived>) -> laravel::Result<()> {
+    if FAIL_NEXT_WEBHOOK_LISTENER.swap(false, Ordering::SeqCst) {
+        return Err(laravel::Error::msg("transient listener error"));
+    }
+    Ok(())
+}
+
+fn create_with_failing_listener() -> Application {
+    configure(true, "sandbox")
+        .with_events(|events, _config| {
+            events.listen(fail_once_webhook_listener);
+        })
+        .create()
+}
+
+#[laravel::test(app = create_with_failing_listener)]
+async fn webhook_listener_failure_releases_owned_lease_for_immediate_retry(
+    app: Application,
+) -> laravel::Result<()> {
+    let ts = laravel::now().timestamp().as_second();
+    let webhook_id = "wh_listener_failure_retry";
+    let inflight_key = format!("polar:webhook:inflight:sandbox:{webhook_id}");
+    let done_key = format!("polar:webhook:sandbox:{webhook_id}");
+
+    let body = json!({
+        "type": "order.paid",
+        "data": { "id": "ord_listener_failure_retry", "total_amount": 1000, "currency": "usd" }
+    })
+    .to_string();
+    let sig = sign_standard_webhook(
+        "polar_whs_test_secret_1234",
+        webhook_id,
+        ts,
+        body.as_bytes(),
+    );
+
+    FAIL_NEXT_WEBHOOK_LISTENER.store(true, Ordering::SeqCst);
+    let failed = app
+        .post("/webhooks/polar")
+        .header("webhook-id", webhook_id)
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .await;
+    assert!(
+        failed.status().is_server_error(),
+        "transient listener failure must return 5xx, got {}",
+        failed.status()
+    );
+    assert!(!cache::get::<bool>(&done_key).await?.unwrap_or(false));
+
+    // Prove directly that the failed handler released its owned lease.
+    let probe_lock = cache::lock(&inflight_key, 60.seconds())?;
+    assert!(
+        probe_lock.acquire().await?,
+        "listener failure must release owned in-flight lease immediately"
+    );
+    assert!(probe_lock.release().await?);
+
+    // Immediate retry succeeds and creates completion marker.
+    app.post("/webhooks/polar")
+        .header("webhook-id", webhook_id)
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .await
+        .assert_ok();
+    assert!(cache::get::<bool>(&done_key).await?.unwrap_or(false));
+
+    // Subsequent duplicate returns 200 duplicate without re-running listeners.
+    let dup = app
+        .post("/webhooks/polar")
+        .header("webhook-id", webhook_id)
+        .header("webhook-timestamp", ts.to_string())
+        .header("webhook-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body)
+        .await;
+    dup.assert_ok();
+    assert_eq!(dup.json()["duplicate"], json!(true));
     Ok(())
 }
